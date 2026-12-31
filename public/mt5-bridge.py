@@ -33,22 +33,35 @@ SCOPE_DEMO_TRADING = "demo_trading"
 
 BOT_MAGIC = 20261231
 DEFAULT_DEMO_SYMBOL = "EURUSDm"
-DEMO_LOT_SIZE = 0.01
+DEMO_LOT_SIZE = 0.01  # Fallback display only; actual lot is dynamically calculated from equity.
+MAX_LOT_SIZE = 0.10
 MAX_OPEN_POSITIONS = 1
-MAX_TRADES_PER_DAY = 3
+MAX_TRADES_PER_DAY = 2
 MAX_DAILY_LOSS_PCT = 0.03
+MAX_PEAK_DRAWDOWN_PCT = 0.10
 MAX_RISK_PER_TRADE_PCT = 0.01
-MAX_SPREAD_POINTS = 30
+MAX_SPREAD_POINTS = 20
+SLIPPAGE_POINTS = 5.0
+COMMISSION_PER_LOT = 0.0
 ATR_PERIOD = 14
-ATR_SL_MULTIPLIER = 1.5
+ATR_SL_MULTIPLIER = 2.0
 SL_TP_RR = 2.0
-EMA_FAST_PERIOD = 9
-EMA_SLOW_PERIOD = 21
-BOT_CANDLE_COUNT = 120
-MIN_BOT_CANDLES = 100
-M15_SECONDS = 15 * 60
-MAX_CANDLE_STALE_SECONDS = 2 * M15_SECONDS
-BOT_POLL_SECONDS = 15.0
+H4_EMA_FAST = 50
+H4_EMA_SLOW = 200
+H4_ADX_PERIOD = 14
+H4_ADX_MIN = 25.0
+H4_ENTRY_LOOKBACK = 20
+H4_EXIT_LOOKBACK = 10
+BOT_CANDLE_COUNT = 260
+MIN_BOT_CANDLES = 220
+H4_SECONDS = 4 * 3600
+MAX_CANDLE_STALE_SECONDS = 2 * H4_SECONDS
+SESSION_START_HOUR = 8
+SESSION_END_HOUR = 17
+WEEKEND_CLOSE_HOUR = 20
+NEWS_WINDOW_SECONDS = 30 * 60
+NEWS_CACHE_MAX_AGE_SECONDS = 24 * 3600
+BOT_POLL_SECONDS = 30.0
 MAX_BOT_LOG_ENTRIES = 100
 MAX_REQUEST_IDS = 200
 DEVIATION_POINTS = 20
@@ -121,6 +134,12 @@ def default_demo_state_path() -> Path:
     local_app_data = os.environ.get("LOCALAPPDATA")
     base = Path(local_app_data) if local_app_data else Path.home() / "AppData" / "Local"
     return base / "TrAIder" / "demo-state.json"
+
+
+def default_news_calendar_path() -> Path:
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    base = Path(local_app_data) if local_app_data else Path.home() / "AppData" / "Local"
+    return base / "TrAIder" / "news-calendar.json"
 
 
 def _atomic_write_json(path: Path, data: Any) -> None:
@@ -256,12 +275,16 @@ def _get_account_state(
             "blocked": False,
             "date": today,
             "startEquity": equity,
+            "peakEquity": equity,
+            "haltedByDrawdown": False,
             "tradesToday": 0,
             "requestIds": {},
         }
         all_state[key] = record
     if not isinstance(record.get("blocked"), bool):
         record["blocked"] = False
+    if not isinstance(record.get("haltedByDrawdown"), bool):
+        record["haltedByDrawdown"] = False
     if not isinstance(record.get("requestIds"), dict):
         record["requestIds"] = {}
     if record.get("date") != today:
@@ -270,6 +293,14 @@ def _get_account_state(
         record["tradesToday"] = 0
     elif record.get("startEquity") is None and equity is not None and math.isfinite(equity) and equity > 0:
         record["startEquity"] = float(equity)
+    if equity is not None and math.isfinite(equity) and equity > 0:
+        peak = record.get("peakEquity")
+        if not isinstance(peak, (int, float)) or float(peak) < float(equity):
+            record["peakEquity"] = float(equity)
+        else:
+            peak_val = float(peak)
+            if peak_val > 0 and (peak_val - float(equity)) / peak_val >= MAX_PEAK_DRAWDOWN_PCT:
+                record["haltedByDrawdown"] = True
     if not isinstance(record.get("tradesToday"), int) or isinstance(record.get("tradesToday"), bool):
         record["tradesToday"] = 0
     return record
@@ -662,24 +693,186 @@ def _compute_ema_series(values: list[float], period: int) -> list[float]:
     return series
 
 
-def _detect_ema_cross(rates, fast_period: int = EMA_FAST_PERIOD, slow_period: int = EMA_SLOW_PERIOD) -> str | None:
-    if rates is None or len(rates) < max(slow_period + 2, MIN_BOT_CANDLES):
+def _compute_adx(bars: list[dict[str, Any]], period: int = H4_ADX_PERIOD) -> float | None:
+    if len(bars) < period * 2 + 1:
         return None
+    tr = [0.0]
+    pdm = [0.0]
+    mdm = [0.0]
+    for i in range(1, len(bars)):
+        h = float(bars[i]["high"])
+        l = float(bars[i]["low"])
+        pc = float(bars[i - 1]["close"])
+        ph = float(bars[i - 1]["high"])
+        pl = float(bars[i - 1]["low"])
+        up = h - ph
+        dn = pl - l
+        tr.append(max(h - l, abs(h - pc), abs(l - pc)))
+        pdm.append(up if up > dn and up > 0 else 0.0)
+        mdm.append(dn if dn > up and dn > 0 else 0.0)
+    atr_s = sum(tr[1 : period + 1])
+    ps = sum(pdm[1 : period + 1])
+    ms = sum(mdm[1 : period + 1])
+    dx_vals: list[float] = []
+    adx_val: float | None = None
+    for i in range(period, len(bars)):
+        if i > period:
+            atr_s = atr_s - atr_s / period + tr[i]
+            ps = ps - ps / period + pdm[i]
+            ms = ms - ms / period + mdm[i]
+        pdi = (100.0 * ps / atr_s) if atr_s > 0 else 0.0
+        mdi = (100.0 * ms / atr_s) if atr_s > 0 else 0.0
+        dx = (100.0 * abs(pdi - mdi) / (pdi + mdi)) if (pdi + mdi) > 0 else 0.0
+        dx_vals.append(dx)
+        if len(dx_vals) == period:
+            adx_val = sum(dx_vals) / period
+        elif len(dx_vals) > period and adx_val is not None:
+            adx_val = (adx_val * (period - 1) + dx) / period
+    return adx_val if adx_val is not None and math.isfinite(adx_val) else None
+
+
+def _floor_to_step(value: float, step: float) -> float:
+    if step <= 0:
+        return 0.0
+    steps = math.floor((value + 1e-12) / step)
+    return round(steps * step, 8)
+
+
+def _calculate_order_size(
+    *,
+    equity: float,
+    sl_dist: float,
+    spread_points: float,
+    point: float,
+    tick_value: float,
+    tick_size: float,
+    volume_min: float,
+    volume_max: float,
+    volume_step: float,
+    slippage_points: float = SLIPPAGE_POINTS,
+    commission_per_lot: float = COMMISSION_PER_LOT,
+) -> tuple[float, float, str | None]:
+    """Return (lot, money_at_risk, skip_reason). Rounds DOWN to broker step and caps at 0.10 lot."""
+    if equity <= 0 or tick_value <= 0 or tick_size <= 0 or point <= 0 or sl_dist <= 0:
+        return 0.0, 0.0, "Invalid equity or symbol specs for risk sizing."
+    value_per_price_unit_per_lot = tick_value / tick_size
+    adverse_cost_price = (spread_points + slippage_points) * point
+    loss_per_lot = (sl_dist + adverse_cost_price) * value_per_price_unit_per_lot + commission_per_lot
+    if loss_per_lot <= 0 or not math.isfinite(loss_per_lot):
+        return 0.0, 0.0, "Unable to compute valid loss per lot."
+
+    max_risk_money = equity * MAX_RISK_PER_TRADE_PCT
+    min_lot_risk = loss_per_lot * volume_min
+    if min_lot_risk > max_risk_money:
+        return (
+            0.0,
+            min_lot_risk,
+            f"Minimum lot ({volume_min:.2f}) risks {min_lot_risk:.2f}, above 1% of equity ({max_risk_money:.2f}).",
+        )
+
+    raw_lot = max_risk_money / loss_per_lot
+    capped = min(raw_lot, MAX_LOT_SIZE, volume_max)
+    lot = _floor_to_step(capped, volume_step)
+    if lot < volume_min:
+        return (
+            0.0,
+            min_lot_risk,
+            f"Rounded lot is below broker minimum ({volume_min:.2f}).",
+        )
+    return lot, lot * loss_per_lot, None
+
+
+def _check_news_window(
+    now: float,
+    news_provider: Callable[[float], dict[str, Any]] | None = None,
+    news_path: Path | None = None,
+) -> tuple[bool, str]:
+    """Return (allowed, message). Fails closed when high-impact EUR/USD news data is unavailable."""
+    if news_provider is not None:
+        try:
+            payload = news_provider(now)
+        except Exception:
+            return False, "High-impact news data is unavailable; new entries paused."
+    else:
+        resolved = news_path if news_path is not None else default_news_calendar_path()
+        try:
+            payload = json.loads(resolved.read_text(encoding="utf-8"))
+        except (FileNotFoundError, OSError, json.JSONDecodeError, ValueError):
+            return False, "High-impact EUR/USD news calendar is unavailable; new entries paused."
+
+    if not isinstance(payload, dict):
+        return False, "High-impact news data is invalid; new entries paused."
+    updated_at = payload.get("updatedAt")
+    events = payload.get("events")
+    if (not isinstance(updated_at, (int, float))
+            or isinstance(updated_at, bool)
+            or (now - float(updated_at)) > NEWS_CACHE_MAX_AGE_SECONDS
+            or not isinstance(events, list)):
+        return False, "High-impact EUR/USD news data is stale or unavailable; new entries paused."
+
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        currency = str(event.get("currency", "")).upper()
+        impact = str(event.get("impact", "")).lower()
+        event_time = event.get("time")
+        if currency not in ("EUR", "USD") or impact != "high":
+            continue
+        if not isinstance(event_time, (int, float)) or isinstance(event_time, bool):
+            continue
+        if abs(float(event_time) - now) <= NEWS_WINDOW_SECONDS:
+            title = str(event.get("title") or f"{currency} high-impact news")
+            return False, f"Blocked by news window (±30m): {title}."
+    return True, "News window clear."
+
+
+def _evaluate_h4_trend_breakout(rates) -> dict[str, Any]:
+    """Evaluate closed H4 candles for EMA 50/200 trend + ADX >= 25 + 20-bar entry / 10-bar exit."""
+    if rates is None or len(rates) < MIN_BOT_CANDLES:
+        return {"entry": None, "exitLong": False, "exitShort": False, "reason": f"Insufficient closed H4 candles (need {MIN_BOT_CANDLES})."}
     bars = sorted(rates, key=lambda bar: int(bar["time"]))
     closes = [_safe_float(bar["close"], math.nan) for bar in bars]
     if any(not math.isfinite(c) or c <= 0 for c in closes):
-        return None
-    fast = _compute_ema_series(closes, fast_period)
-    slow = _compute_ema_series(closes, slow_period)
-    if len(fast) < 2 or len(slow) < 2:
-        return None
-    prev_fast, curr_fast = fast[-2], fast[-1]
-    prev_slow, curr_slow = slow[-2], slow[-1]
-    if prev_fast <= prev_slow and curr_fast > curr_slow:
-        return "Buy"
-    if prev_fast >= prev_slow and curr_fast < curr_slow:
-        return "Sell"
-    return None
+        return {"entry": None, "exitLong": False, "exitShort": False, "reason": "Invalid H4 candle prices."}
+
+    fast_series = _compute_ema_series(closes, H4_EMA_FAST)
+    slow_series = _compute_ema_series(closes, H4_EMA_SLOW)
+    adx = _compute_adx(bars, H4_ADX_PERIOD)
+    if not fast_series or not slow_series or adx is None:
+        return {"entry": None, "exitLong": False, "exitShort": False, "reason": "Indicators not ready."}
+
+    fast = fast_series[-1]
+    slow = slow_series[-1]
+    latest_close = float(bars[-1]["close"])
+
+    prev_10_high = max(float(b["high"]) for b in bars[-1 - H4_EXIT_LOOKBACK : -1])
+    prev_10_low = min(float(b["low"]) for b in bars[-1 - H4_EXIT_LOOKBACK : -1])
+    exit_long = latest_close < prev_10_low
+    exit_short = latest_close > prev_10_high
+
+    prev_20_high = max(float(b["high"]) for b in bars[-1 - H4_ENTRY_LOOKBACK : -1])
+    prev_20_low = min(float(b["low"]) for b in bars[-1 - H4_ENTRY_LOOKBACK : -1])
+
+    entry: str | None = None
+    if adx < H4_ADX_MIN:
+        reason = f"ADX {adx:.1f} below {H4_ADX_MIN:.0f}; trend too weak."
+    elif fast > slow and latest_close > prev_20_high:
+        entry = "Buy"
+        reason = f"H4 EMA 50 > 200, ADX {adx:.1f}, close broke 20-bar high."
+    elif fast < slow and latest_close < prev_20_low:
+        entry = "Sell"
+        reason = f"H4 EMA 50 < 200, ADX {adx:.1f}, close broke 20-bar low."
+    else:
+        trend = "bullish" if fast > slow else "bearish" if fast < slow else "flat"
+        reason = f"No 20-bar breakout (H4 trend {trend}, ADX {adx:.1f})."
+
+    return {
+        "entry": entry,
+        "exitLong": exit_long,
+        "exitShort": exit_short,
+        "adx": round(adx, 1),
+        "reason": reason,
+    }
 
 
 def _execute_demo_order(
@@ -694,6 +887,8 @@ def _execute_demo_order(
     demo_state_lock: Lock,
     demo_symbol: str,
     now: float,
+    news_provider: Callable[[float], dict[str, Any]] | None = None,
+    news_path: Path | None = None,
 ) -> dict[str, Any]:
     # Hard refusal for real and contest accounts with no override.
     if account.trade_mode != mt5.ACCOUNT_TRADE_MODE_DEMO:
@@ -707,13 +902,26 @@ def _execute_demo_order(
     if equity <= 0:
         return {"status": "invalid_equity", "message": "MT5 did not report a positive account equity."}
 
+    dt_now = datetime.fromtimestamp(now, tz=timezone.utc)
+    if dt_now.weekday() == 4 and dt_now.hour >= WEEKEND_CLOSE_HOUR:
+        return {"status": "weekend_window", "message": "New entries are paused before the weekend."}
+    if not (SESSION_START_HOUR <= dt_now.hour < SESSION_END_HOUR):
+        return {"status": "outside_session", "message": f"New entries allowed only {SESSION_START_HOUR:02d}:00-{SESSION_END_HOUR:02d}:00 UTC."}
+
+    news_ok, news_msg = _check_news_window(now, news_provider=news_provider, news_path=news_path)
+    if not news_ok:
+        return {"status": "news_blocked", "message": news_msg}
+
     today = utc_date_str(now)
     key = _account_key(clean_server, clean_login)
     with demo_state_lock:
         all_state = load_demo_state(resolved_demo_state)
         record = _get_account_state(all_state, key, today, equity)
+        save_demo_state(resolved_demo_state, all_state)
         if clean_req in record.get("requestIds", {}):
             return {"status": "duplicate_request", "message": "Repeated request_id ignored."}
+        if record.get("haltedByDrawdown"):
+            return {"status": "peak_drawdown_halt", "message": "10% peak drawdown limit reached. Reset manually to resume trading."}
         if record.get("blocked"):
             return {"status": "orders_blocked", "message": "New orders are blocked in the bridge."}
 
@@ -728,12 +936,12 @@ def _execute_demo_order(
         if len(bot_open) >= MAX_OPEN_POSITIONS:
             return {"status": "position_limit", "message": "Maximum of 1 open bot position reached."}
 
-        today_dt = datetime.fromtimestamp(now, tz=timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-        end_dt = datetime.fromtimestamp(now, tz=timezone.utc) + timedelta(minutes=1)
+        today_dt = dt_now.replace(hour=0, minute=0, second=0, microsecond=0)
+        end_dt = dt_now + timedelta(minutes=1)
         deals = mt5.history_deals_get(today_dt, end_dt) or ()
         trades_today = max(int(record.get("tradesToday", 0)), _count_bot_entries_today(deals, today_dt.timestamp()))
         if trades_today >= MAX_TRADES_PER_DAY:
-            return {"status": "daily_trade_limit", "message": "Daily limit of 3 trades reached."}
+            return {"status": "daily_trade_limit", "message": f"Daily limit of {MAX_TRADES_PER_DAY} trades reached."}
 
         info = _get_symbol_for_trading(mt5, demo_symbol)
         if info is None:
@@ -750,23 +958,39 @@ def _execute_demo_order(
         if spread_points > MAX_SPREAD_POINTS:
             return {"status": "spread_too_wide", "message": f"Spread ({spread_points:.1f} pts) exceeds limit ({MAX_SPREAD_POINTS} pts)."}
 
-        rates = mt5.copy_rates_from_pos(demo_symbol, getattr(mt5, "TIMEFRAME_M15", 15), 1, ATR_PERIOD + 2)
+        rates = mt5.copy_rates_from_pos(demo_symbol, getattr(mt5, "TIMEFRAME_H4", 16388), 1, ATR_PERIOD + 2)
         atr = _compute_atr(rates, ATR_PERIOD)
         if atr is None:
-            return {"status": "volatility_unavailable", "message": "Not enough closed candles to compute ATR stop-loss."}
+            return {"status": "volatility_unavailable", "message": "Not enough closed H4 candles to compute ATR stop-loss."}
 
         stops_level = max(int(getattr(info, "trade_stops_level", 0) or 0), int(getattr(info, "trade_freeze_level", 0) or 0))
         min_stop_dist = stops_level * point
         sl_dist = max(atr * ATR_SL_MULTIPLIER, min_stop_dist)
         tp_dist = max(sl_dist * SL_TP_RR, min_stop_dist)
 
+        volume_min = _safe_float(getattr(info, "volume_min", 0.01), 0.01)
+        volume_max = _safe_float(getattr(info, "volume_max", MAX_LOT_SIZE), MAX_LOT_SIZE)
+        volume_step = _safe_float(getattr(info, "volume_step", 0.01), 0.01)
         tick_value = _safe_float(getattr(info, "trade_tick_value", 0.0))
         tick_size = _safe_float(getattr(info, "trade_tick_size", point))
-        if tick_value <= 0 or tick_size <= 0:
-            return {"status": "invalid_symbol", "message": "Invalid symbol tick value for risk calculation."}
-        risk_at_stop = (sl_dist / tick_size) * tick_value * DEMO_LOT_SIZE
-        if risk_at_stop > equity * MAX_RISK_PER_TRADE_PCT:
-            return {"status": "risk_limit_exceeded", "message": f"Estimated risk at stop ({risk_at_stop:.2f}) exceeds 1% of equity."}
+
+        lot, money_at_risk, skip_reason = _calculate_order_size(
+            equity=equity,
+            sl_dist=sl_dist,
+            spread_points=spread_points,
+            point=point,
+            tick_value=tick_value,
+            tick_size=tick_size,
+            volume_min=volume_min,
+            volume_max=volume_max,
+            volume_step=volume_step,
+        )
+        if lot <= 0 or skip_reason is not None:
+            return {
+                "status": "risk_limit_exceeded",
+                "moneyAtRisk": round(money_at_risk, 2),
+                "message": skip_reason or "Calculated lot exceeds 1% equity risk.",
+            }
 
         entry_price = float(tick.ask if side == "Buy" else tick.bid)
         if side == "Buy":
@@ -781,7 +1005,7 @@ def _execute_demo_order(
         request = {
             "action": getattr(mt5, "TRADE_ACTION_DEAL", 1),
             "symbol": demo_symbol,
-            "volume": DEMO_LOT_SIZE,
+            "volume": lot,
             "type": order_type,
             "price": round(entry_price, digits),
             "sl": sl_price,
@@ -802,7 +1026,8 @@ def _execute_demo_order(
         outcome["symbol"] = demo_symbol
         outcome["sl"] = sl_price
         outcome["tp"] = tp_price
-        outcome["volume"] = DEMO_LOT_SIZE
+        outcome["volume"] = lot
+        outcome["moneyAtRisk"] = round(money_at_risk, 2)
         if outcome.get("status") == "ok":
             record["tradesToday"] = trades_today + 1
         _record_request_result(record, clean_req, outcome)
@@ -884,7 +1109,7 @@ def _execute_demo_close(
 
 
 class _DemoBot:
-    """In-bridge EMA 9/21 closed-candle M15 trading loop. Always starts Stopped."""
+    """In-bridge H4 trend-breakout (EMA 50/200 + ADX >= 25) loop. Always starts Stopped."""
 
     def __init__(
         self,
@@ -897,6 +1122,8 @@ class _DemoBot:
         demo_symbol: str,
         now_fn: Callable[[], float],
         poll_seconds: float = BOT_POLL_SECONDS,
+        news_provider: Callable[[float], dict[str, Any]] | None = None,
+        news_path: Path | None = None,
     ):
         self._mt5 = mt5
         self._terminal_lock = terminal_lock
@@ -906,6 +1133,8 @@ class _DemoBot:
         self._demo_symbol = demo_symbol
         self._now_fn = now_fn
         self._poll_seconds = poll_seconds
+        self._news_provider = news_provider
+        self._news_path = news_path
 
         self._lock = Lock()
         self._stop_event = threading.Event()
@@ -963,7 +1192,7 @@ class _DemoBot:
         with self._lock:
             next_candle = self._next_candle_time
             if self._running and (next_candle is None or next_candle <= int(now)):
-                next_candle = ((int(now) // M15_SECONDS) + 1) * M15_SECONDS
+                next_candle = ((int(now) // H4_SECONDS) + 1) * H4_SECONDS
             return {
                 "running": self._running,
                 "lastCandleTime": self._last_candle_time,
@@ -984,12 +1213,12 @@ class _DemoBot:
             self._login = login
             self._server = server
             self._last_error = None
-            self._next_candle_time = ((int(now) // M15_SECONDS) + 1) * M15_SECONDS
+            self._next_candle_time = ((int(now) // H4_SECONDS) + 1) * H4_SECONDS
             self._stop_event.clear()
             if self._thread is None or not self._thread.is_alive():
                 self._thread = threading.Thread(target=self._loop, name="mt5-demo-bot", daemon=True)
                 self._thread.start()
-        self._append_log("Bot started", f"EMA 9/21 closed M15 bot started for {self._demo_symbol}.", at=now)
+        self._append_log("Bot started", f"H4 trend-breakout (EMA 50/200 + ADX 25) bot started for {self._demo_symbol}.", at=now)
         return {"status": "ok", "running": True, "message": "Bot started in the bridge."}
 
     def stop(self, reason: str = "Stopped from the website.") -> dict[str, Any]:
@@ -1046,6 +1275,8 @@ class _DemoBot:
             demo_state_lock=self._demo_state_lock,
             demo_symbol=self._demo_symbol,
             now=now,
+            news_provider=self._news_provider,
+            news_path=self._news_path,
         )
         status = outcome.get("status")
         if status == "ok":
@@ -1053,7 +1284,7 @@ class _DemoBot:
                 self._last_error = None
             self._append_log(
                 "Opened",
-                f"EMA 9/21 {side} cross on {self._demo_symbol} ({DEMO_LOT_SIZE:.2f} lot, SL {outcome.get('sl')}, TP {outcome.get('tp')}).",
+                f"H4 trend-breakout {side} on {self._demo_symbol} ({outcome.get('volume', 0):.2f} lot, risk ${outcome.get('moneyAtRisk', 0):.2f}, SL {outcome.get('sl')}, TP {outcome.get('tp')}).",
                 side=side,
                 ticket=outcome.get("order") or None,
                 candle_time=candle_time,
@@ -1061,7 +1292,11 @@ class _DemoBot:
             )
         elif status == "duplicate_request":
             return
-        elif status in ("orders_blocked", "daily_loss_limit", "daily_trade_limit", "position_limit", "spread_too_wide", "risk_limit_exceeded"):
+        elif status in ("orders_blocked", "daily_loss_limit", "daily_trade_limit", "position_limit",
+                        "spread_too_wide", "risk_limit_exceeded", "peak_drawdown_halt",
+                        "outside_session", "weekend_window", "news_blocked"):
+            if status == "peak_drawdown_halt":
+                self.stop("Bot stopped: 10% peak drawdown limit reached. Manual reset required.")
             self._append_log("Skipped", outcome.get("message", status), level="warn", side=side, candle_time=candle_time, at=now)
         else:
             msg = outcome.get("message", str(status))
@@ -1074,9 +1309,19 @@ class _DemoBot:
             self.stop("Bot stopped: only MT5 DEMO accounts are allowed.")
             return
 
+        # Check peak equity drawdown halt before evaluating candles.
+        equity = _safe_float(getattr(account, "equity", 0.0), 0.0)
+        today = utc_date_str(now)
+        key = _account_key(server, login)
+        with self._demo_state_lock:
+            all_state = load_demo_state(self._demo_state_path)
+            record = _get_account_state(all_state, key, today, equity if equity > 0 else None)
+            save_demo_state(self._demo_state_path, all_state)
+            halted_dd = bool(record.get("haltedByDrawdown", False))
+
         with self._lock:
             self._last_checked_at = now
-            self._next_candle_time = ((int(now) // M15_SECONDS) + 1) * M15_SECONDS
+            self._next_candle_time = ((int(now) // H4_SECONDS) + 1) * H4_SECONDS
             pending_ticket = self._pending_close_ticket
             pending_open = self._pending_open_side
             pending_candle = self._pending_close_candle_time
@@ -1131,13 +1376,11 @@ class _DemoBot:
                         self._last_error = None
                     self._append_log(
                         "Closed",
-                        f"Retry succeeded closing position #{pending_ticket} after opposite EMA 9/21 cross.",
+                        f"Retry succeeded closing position #{pending_ticket}.",
                         ticket=pending_ticket,
                         candle_time=pending_candle,
                         at=now,
                     )
-                    if pending_open in ("Buy", "Sell") and pending_candle is not None:
-                        self._attempt_open_after_cross(account, login, server, pending_open, pending_candle, now)
                 else:
                     msg = close_res.get("message", "Close retry failed.")
                     with self._lock:
@@ -1152,9 +1395,37 @@ class _DemoBot:
                     )
                     return
 
-        rates = self._mt5.copy_rates_from_pos(self._demo_symbol, getattr(self._mt5, "TIMEFRAME_M15", 15), 1, BOT_CANDLE_COUNT)
+        # Always close the bot's own positions before the weekend (even if blocked/halted).
+        dt_now = datetime.fromtimestamp(now, tz=timezone.utc)
+        if dt_now.weekday() == 4 and dt_now.hour >= WEEKEND_CLOSE_HOUR:
+            open_positions = self._mt5.positions_get() or ()
+            bot_positions = [p for p in open_positions if int(getattr(p, "magic", 0)) == BOT_MAGIC]
+            for pos in bot_positions:
+                ticket = int(pos.ticket)
+                close_req = f"bot-weekend-{today}-{ticket}"
+                close_res = _execute_demo_close(
+                    self._mt5, account,
+                    clean_login=login, clean_server=server, ticket=ticket, clean_req=close_req,
+                    resolved_demo_state=self._demo_state_path, demo_state_lock=self._demo_state_lock, now=now,
+                )
+                if close_res.get("status") != "ok":
+                    msg = close_res.get("message", "Weekend close failed.")
+                    with self._lock:
+                        self._pending_close_ticket = ticket
+                        self._pending_open_side = None
+                        self._last_error = msg
+                    self._append_log("Close failed", f"Weekend close failed for #{ticket}: {msg}. Will retry.", level="error", ticket=ticket, at=now)
+                    return
+                self._append_log("Closed", f"Closed position #{ticket} before the weekend.", ticket=ticket, at=now)
+            return
+
+        if halted_dd:
+            self.stop("Bot stopped: 10% peak drawdown limit reached. Manual reset required.")
+            return
+
+        rates = self._mt5.copy_rates_from_pos(self._demo_symbol, getattr(self._mt5, "TIMEFRAME_H4", 16388), 1, BOT_CANDLE_COUNT)
         if rates is None or len(rates) < MIN_BOT_CANDLES:
-            msg = f"Insufficient closed M15 candles for {self._demo_symbol} (need at least {MIN_BOT_CANDLES})."
+            msg = f"Insufficient closed H4 candles for {self._demo_symbol} (need at least {MIN_BOT_CANDLES})."
             with self._lock:
                 self._last_error = msg
             self._append_log("Skipped", msg, level="warn", at=now)
@@ -1165,12 +1436,12 @@ class _DemoBot:
         with self._lock:
             self._last_candle_time = latest_time
 
-        # Refuse stale candle data (older than 2 M15 bars after candle close).
-        if (now - (latest_time + M15_SECONDS)) > MAX_CANDLE_STALE_SECONDS:
+        # Refuse stale candle data (older than 2 H4 bars after candle close).
+        if (now - (latest_time + H4_SECONDS)) > MAX_CANDLE_STALE_SECONDS:
             with self._lock:
                 already_logged = self._last_stale_logged_candle == latest_time
                 self._last_stale_logged_candle = latest_time
-                msg = "Stale M15 candle data; bot took no action."
+                msg = "Stale H4 candle data; bot took no action."
                 self._last_error = msg
             if not already_logged:
                 self._append_log("Skipped", msg, level="warn", candle_time=latest_time, at=now)
@@ -1181,61 +1452,48 @@ class _DemoBot:
                 return
             self._acted_candle_time = latest_time
 
-        cross_side = _detect_ema_cross(bars, EMA_FAST_PERIOD, EMA_SLOW_PERIOD)
-        if cross_side is None:
-            with self._lock:
-                self._last_error = None
-            self._append_log("Checked", f"Closed M15 candle checked — no EMA {EMA_FAST_PERIOD}/{EMA_SLOW_PERIOD} cross.", candle_time=latest_time, at=now)
-            return
-
-        # Close any opposite-side position owned by this bot regardless of block/daily limits.
+        signal = _evaluate_h4_trend_breakout(bars)
         open_positions = self._mt5.positions_get() or ()
-        opposite_positions = [
-            p for p in open_positions
-            if int(getattr(p, "magic", 0)) == BOT_MAGIC
-            and ("Buy" if int(getattr(p, "type", 0)) == 0 else "Sell") != cross_side
-        ]
-        for pos in opposite_positions:
+        bot_positions = [p for p in open_positions if int(getattr(p, "magic", 0)) == BOT_MAGIC]
+
+        # Close bot's own positions on opposite 10-candle close exit regardless of blocks/limits.
+        for pos in bot_positions:
             ticket = int(pos.ticket)
-            close_req = f"bot-close-{latest_time}-{ticket}"
+            is_buy = int(getattr(pos, "type", 0)) == 0
+            should_exit = (is_buy and signal["exitLong"]) or ((not is_buy) and signal["exitShort"])
+            if not should_exit:
+                continue
+            close_req = f"bot-exit10-{latest_time}-{ticket}"
             close_res = _execute_demo_close(
-                self._mt5,
-                account,
-                clean_login=login,
-                clean_server=server,
-                ticket=ticket,
-                clean_req=close_req,
-                resolved_demo_state=self._demo_state_path,
-                demo_state_lock=self._demo_state_lock,
-                now=now,
+                self._mt5, account,
+                clean_login=login, clean_server=server, ticket=ticket, clean_req=close_req,
+                resolved_demo_state=self._demo_state_path, demo_state_lock=self._demo_state_lock, now=now,
             )
             if close_res.get("status") != "ok":
-                msg = close_res.get("message", "Failed to close opposite position.")
+                msg = close_res.get("message", "Exit close failed.")
                 with self._lock:
                     self._pending_close_ticket = ticket
-                    self._pending_open_side = cross_side
+                    self._pending_open_side = None
                     self._pending_close_candle_time = latest_time
                     self._last_error = msg
-                self._append_log(
-                    "Close failed",
-                    f"Opposite EMA cross close failed for #{ticket}: {msg}. Will retry.",
-                    level="error",
-                    side=cross_side,
-                    ticket=ticket,
-                    candle_time=latest_time,
-                    at=now,
-                )
+                self._append_log("Close failed", f"10-bar exit close failed for #{ticket}: {msg}. Will retry.", level="error", ticket=ticket, candle_time=latest_time, at=now)
                 return
             self._append_log(
                 "Closed",
-                f"Closed position #{ticket} on opposite EMA {EMA_FAST_PERIOD}/{EMA_SLOW_PERIOD} cross.",
-                side=cross_side,
+                f"Closed position #{ticket} on opposite 10-candle H4 close.",
                 ticket=ticket,
                 candle_time=latest_time,
                 at=now,
             )
 
-        self._attempt_open_after_cross(account, login, server, cross_side, latest_time, now)
+        entry_side = signal["entry"]
+        if entry_side is None:
+            with self._lock:
+                self._last_error = None
+            self._append_log("Checked", signal["reason"], candle_time=latest_time, at=now)
+            return
+
+        self._attempt_open_after_cross(account, login, server, entry_side, latest_time, now)
 
     def step(self) -> None:
         with self._lock:
@@ -1262,6 +1520,8 @@ def _read_demo_state_inner(
     demo_symbol: str,
     now: float,
     bot_snapshot: dict[str, Any] | None = None,
+    news_provider: Callable[[float], dict[str, Any]] | None = None,
+    news_path: Path | None = None,
 ) -> dict[str, Any]:
     digits = account.currency_digits if 0 <= account.currency_digits <= 8 else 2
     end = datetime.fromtimestamp(now, tz=timezone.utc) + timedelta(minutes=1)
@@ -1277,6 +1537,7 @@ def _read_demo_state_inner(
 
     quote = None
     info = _get_symbol_for_trading(mt5, demo_symbol)
+    spread_points = 0.0
     if info is not None:
         tick = mt5.symbol_info_tick(demo_symbol)
         if tick is not None and math.isfinite(tick.bid) and math.isfinite(tick.ask) and 0 < tick.bid <= tick.ask:
@@ -1286,9 +1547,12 @@ def _read_demo_state_inner(
                 "bid": float(tick.bid),
                 "ask": float(tick.ask),
             }
+            pt = _safe_float(getattr(info, "point", 0.0))
+            if pt > 0:
+                spread_points = (tick.ask - tick.bid) / pt
 
-    # Fetch closed candles only (start_pos=1 skips the currently forming bar).
-    rates = mt5.copy_rates_from_pos(demo_symbol, getattr(mt5, "TIMEFRAME_M15", 15), 1, 30)
+    # Fetch closed H4 candles for preview and display.
+    rates = mt5.copy_rates_from_pos(demo_symbol, getattr(mt5, "TIMEFRAME_H4", 16388), 1, 30)
     closed_candles = [] if rates is None else [
         {"time": int(bar["time"]), "open": float(bar["open"]), "high": float(bar["high"]),
          "low": float(bar["low"]), "close": float(bar["close"]), "volume": int(bar["tick_volume"])}
@@ -1301,11 +1565,42 @@ def _read_demo_state_inner(
     if isinstance(start_equity, (int, float)) and start_equity > 0:
         daily_loss_pct = max(0.0, (float(start_equity) - equity) / float(start_equity))
 
+    peak_equity = state_record.get("peakEquity")
+    peak_val = float(peak_equity) if isinstance(peak_equity, (int, float)) and peak_equity > 0 else equity
+    peak_dd_pct = max(0.0, (peak_val - equity) / peak_val) if peak_val > 0 else 0.0
+    halted_by_dd = bool(state_record.get("haltedByDrawdown", False))
+
+    news_ok, news_msg = _check_news_window(now, news_provider=news_provider, news_path=news_path)
+    calc_lot = 0.0
+    money_at_risk = 0.0
+    risk_skip_reason: str | None = None
+    atr = _compute_atr(rates, ATR_PERIOD)
+    if info is not None and atr is not None and equity > 0:
+        pt = _safe_float(getattr(info, "point", 0.0))
+        stops_level = max(int(getattr(info, "trade_stops_level", 0) or 0), int(getattr(info, "trade_freeze_level", 0) or 0))
+        sl_dist = max(atr * ATR_SL_MULTIPLIER, stops_level * pt)
+        calc_lot, money_at_risk, risk_skip_reason = _calculate_order_size(
+            equity=equity,
+            sl_dist=sl_dist,
+            spread_points=spread_points,
+            point=pt,
+            tick_value=_safe_float(getattr(info, "trade_tick_value", 0.0)),
+            tick_size=_safe_float(getattr(info, "trade_tick_size", pt)),
+            volume_min=_safe_float(getattr(info, "volume_min", 0.01), 0.01),
+            volume_max=_safe_float(getattr(info, "volume_max", MAX_LOT_SIZE), MAX_LOT_SIZE),
+            volume_step=_safe_float(getattr(info, "volume_step", 0.01), 0.01),
+        )
+    elif atr is None:
+        risk_skip_reason = "Insufficient H4 candles for ATR stop calculation."
+
     return {
         "tradingEnabled": bool(allow_demo_trading),
         "blocked": bool(state_record.get("blocked", False)),
+        "haltedByDrawdown": halted_by_dd,
+        "peakEquity": round(peak_val, 2),
+        "peakDrawdownPct": round(peak_dd_pct * 100.0, 2),
         "symbol": demo_symbol,
-        "lotSize": DEMO_LOT_SIZE,
+        "lotSize": calc_lot if calc_lot > 0 else 0.0,
         "magic": BOT_MAGIC,
         "positions": formatted_positions,
         "botOpenPositions": bot_open_count,
@@ -1316,8 +1611,17 @@ def _read_demo_state_inner(
             "maxOpenPositions": MAX_OPEN_POSITIONS,
             "maxTradesPerDay": MAX_TRADES_PER_DAY,
             "maxDailyLossPct": MAX_DAILY_LOSS_PCT * 100.0,
+            "maxPeakDrawdownPct": MAX_PEAK_DRAWDOWN_PCT * 100.0,
             "maxRiskPerTradePct": MAX_RISK_PER_TRADE_PCT * 100.0,
             "maxSpreadPoints": MAX_SPREAD_POINTS,
+            "maxLotSize": MAX_LOT_SIZE,
+        },
+        "risk": {
+            "calculatedLot": calc_lot,
+            "moneyAtRisk": round(money_at_risk, 2),
+            "skipReason": risk_skip_reason,
+            "newsAllowed": news_ok,
+            "newsStatus": news_msg,
         },
         "quote": quote,
         "earnings": {**earnings, "currency": account.currency[:16], "digits": digits},
@@ -1342,6 +1646,8 @@ def create_bridge(
     demo_symbol: str = DEFAULT_DEMO_SYMBOL,
     store_path: Path | None = None,
     demo_state_path: Path | None = None,
+    news_provider: Callable[[float], dict[str, Any]] | None = None,
+    news_path: Path | None = None,
     prompt_fn: Callable[[str, str], str] | None = None,
     pair_timeout: float = PAIR_TIMEOUT_SECONDS,
     rate_limit_seconds: float = PAIR_RATE_LIMIT_SECONDS,
@@ -1380,6 +1686,8 @@ def create_bridge(
         allow_demo_trading=allow_demo_trading,
         demo_symbol=demo_symbol,
         now_fn=now_fn,
+        news_provider=news_provider,
+        news_path=news_path,
     )
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False))
@@ -1420,6 +1728,8 @@ def create_bridge(
                 demo_symbol=demo_symbol,
                 now=now,
                 bot_snapshot=bot.snapshot(),
+                news_provider=news_provider,
+                news_path=news_path,
             )
 
         with terminal_lock:
@@ -1448,9 +1758,32 @@ def create_bridge(
         with terminal_lock:
             return verify_account(mt5, clean_login, clean_server, apply_block)
 
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False))
+    def reset_demo_drawdown_halt(login: str, server: str) -> dict[str, Any]:
+        """Manually clear the 10% peak drawdown halt and reset peak equity to current equity."""
+        clean_login = login.strip()
+        clean_server = server.strip()
+        now = now_fn()
+        today = utc_date_str(now)
+        key = _account_key(clean_server, clean_login)
+
+        def reset_halt(account):
+            equity = _safe_float(getattr(account, "equity", 0.0), 0.0)
+            with demo_state_lock:
+                all_state = load_demo_state(resolved_demo_state)
+                record = _get_account_state(all_state, key, today, equity if equity > 0 else None)
+                record["haltedByDrawdown"] = False
+                if equity > 0:
+                    record["peakEquity"] = equity
+                save_demo_state(resolved_demo_state, all_state)
+            return {"status": "ok", "haltedByDrawdown": False, "peakEquity": equity}
+
+        with terminal_lock:
+            return verify_account(mt5, clean_login, clean_server, reset_halt)
+
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True))
     def start_demo_bot(login: str, server: str) -> dict[str, Any]:
-        """Start the in-bridge EMA 9/21 M15 demo trading bot for a verified DEMO account."""
+        """Start the in-bridge H4 trend-breakout demo trading bot for a verified DEMO account."""
         if not allow_demo_trading:
             return {"status": "trading_disabled", "message": "Restart the bridge with --allow-demo-trading to start the bot."}
         clean_login = login.strip()
@@ -1499,6 +1832,8 @@ def create_bridge(
                     demo_state_lock=demo_state_lock,
                     demo_symbol=demo_symbol,
                     now=now,
+                    news_provider=news_provider,
+                    news_path=news_path,
                 ),
             )
 

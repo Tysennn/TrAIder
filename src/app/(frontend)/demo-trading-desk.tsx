@@ -55,6 +55,7 @@ export default function DemoTradingDesk({
   setDemoOrdersBlocked,
   startDemoBot,
   stopDemoBot,
+  resetDrawdownHalt,
 }: {
   connected: boolean
   pair: string
@@ -65,6 +66,7 @@ export default function DemoTradingDesk({
   setDemoOrdersBlocked: (blocked: boolean) => Promise<DemoActionResult>
   startDemoBot: () => Promise<DemoActionResult>
   stopDemoBot: () => Promise<DemoActionResult>
+  resetDrawdownHalt: () => Promise<DemoActionResult>
 }) {
   const [state, setState] = useState<DemoTradingState | null>(null)
   const [updating, setUpdating] = useState(false)
@@ -127,9 +129,32 @@ export default function DemoTradingDesk({
   const botOpenCount = state?.botOpenPositions ?? 0
   const maxOpen = state?.limits.maxOpenPositions ?? 1
   const tradesToday = state?.tradesToday ?? 0
-  const maxTrades = state?.limits.maxTradesPerDay ?? 3
+  const maxTrades = state?.limits.maxTradesPerDay ?? 2
   const dailyLossPct = state?.dailyLossPct ?? 0
   const maxDailyLossPct = state?.limits.maxDailyLossPct ?? 3
+  const peakDrawdownPct = state?.peakDrawdownPct ?? 0
+  const maxPeakDrawdownPct = state?.limits.maxPeakDrawdownPct ?? 10
+  const haltedByDrawdown = Boolean(state?.haltedByDrawdown)
+  const calcLot = state?.risk.calculatedLot ?? 0
+  const moneyAtRisk = state?.risk.moneyAtRisk ?? 0
+  const riskSkipReason = state?.risk.skipReason ?? null
+  const newsAllowed = state?.risk.newsAllowed ?? false
+  const newsStatus = state?.risk.newsStatus ?? 'News data unavailable.'
+
+  async function handleResetDrawdownHalt() {
+    setBusyAction(true)
+    try {
+      const res = await resetDrawdownHalt()
+      setNotice(res.status === 'ok'
+        ? 'Peak drawdown halt cleared. Peak equity reset to current equity.'
+        : res.message || `Unable to reset drawdown halt (${res.status}).`)
+      await refresh(AbortSignal.timeout(10000))
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : 'Failed to reset drawdown halt.')
+    } finally {
+      setBusyAction(false)
+    }
+  }
 
   async function handleStartBot() {
     setBusyAction(true)
@@ -230,7 +255,9 @@ export default function DemoTradingDesk({
     ['Open profit or loss', 'Live floating P/L + swap', state?.earnings.openTotal],
   ] as const
 
-  const canPlaceOrder = tradingEnabled && !blocked && !busyAction && botOpenCount < maxOpen && tradesToday < maxTrades && dailyLossPct < maxDailyLossPct
+  const canPlaceOrder = tradingEnabled && !blocked && !haltedByDrawdown && !busyAction
+    && calcLot > 0 && newsAllowed
+    && botOpenCount < maxOpen && tradesToday < maxTrades && dailyLossPct < maxDailyLossPct
   const lastCandleText = connected && state?.bot.lastCandleTime ? `${formatLogTime(state.bot.lastCandleTime)} UTC` : '—'
   const nextCountdown = connected && botRunning && nowMs ? formatCountdown(state?.bot.nextCandleTime, nowMs) : '—'
   const activityLog = connected ? (state?.bot.activityLog ?? []) : []
@@ -249,6 +276,10 @@ export default function DemoTradingDesk({
 
     {connected && !isDemo && <p role="alert" className="rounded-lg border border-amber/30 bg-[#32281f] p-3 text-sm text-amber">You are connected to a REAL account. Order execution is permanently disabled and cannot be overridden.</p>}
     {connected && isDemo && state && !state.tradingEnabled && <p role="status" className="rounded-lg border border-line bg-[#241d34] p-3 text-sm text-muted">Bridge is running in read-only mode. Restart it with <code className="font-mono text-ink">--allow-demo-trading</code> and approve this browser again to enable demo trading.</p>}
+    {connected && haltedByDrawdown && <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose/40 bg-[#33222d] p-3 text-sm text-rose">
+      <span>10% peak drawdown halt is active ({peakDrawdownPct.toFixed(2)}% from peak). Bot stopped and new orders blocked until manually reset.</span>
+      <button type="button" className={control} disabled={busyAction} onClick={() => void handleResetDrawdownHalt()}>Reset drawdown halt</button>
+    </div>}
     {connected && state?.bot.lastError && <p role="alert" className="rounded-lg border border-amber/30 bg-[#32281f] p-3 text-sm text-amber">{state.bot.lastError}</p>}
     {connected && staleError && <p role="alert" className="rounded-lg border border-amber/30 bg-[#32281f] p-3 text-sm text-amber">{staleError}</p>}
 
@@ -274,34 +305,37 @@ export default function DemoTradingDesk({
         <span>Last candle: <strong className="font-mono text-ink">{lastCandleText}</strong></span>
         <span>Next candle in: <strong className="font-mono text-ink">{nextCountdown}</strong></span>
         <span>Symbol: <strong className="text-ink">{state?.symbol ?? 'EURUSDm'}</strong></span>
-        <span>Size: <strong className="text-ink">{(state?.lotSize ?? 0.01).toFixed(2)} lot</strong></span>
+        <span>Calculated lot: <strong className="font-mono text-ink">{calcLot > 0 ? calcLot.toFixed(2) : 'Skipped'}</strong></span>
+        <span>Money at risk: <strong className="font-mono text-ink">{moneyAtRisk > 0 ? `${moneyAtRisk.toFixed(2)} ${currency}` : '—'}</strong></span>
         <span>Bot open: <strong className="text-ink">{botOpenCount}/{maxOpen}</strong></span>
         <span>Today: <strong className="text-ink">{tradesToday}/{maxTrades} trades</strong></span>
         <span>Daily loss: <strong className={dailyLossPct >= maxDailyLossPct ? 'text-rose' : 'text-ink'}>{dailyLossPct.toFixed(2)}%/{maxDailyLossPct}%</strong></span>
+        <span>Peak DD: <strong className={peakDrawdownPct >= maxPeakDrawdownPct || haltedByDrawdown ? 'text-rose' : 'text-ink'}>{peakDrawdownPct.toFixed(2)}%/{maxPeakDrawdownPct}%</strong></span>
       </div>
+      {connected && (riskSkipReason || !newsAllowed) && <p role="status" className="rounded-lg border border-amber/30 bg-[#32281f] px-3 py-2 text-xs text-amber">{riskSkipReason || newsStatus}</p>}
       <fieldset disabled={!connected || busyAction}>
-        <legend className="mb-2 text-sm font-semibold text-muted">Bridge bot · EMA 9/21 on closed M15 candles</legend>
+        <legend className="mb-2 text-sm font-semibold text-muted">Bridge bot · H4 Trend-Breakout (EMA 50/200 + ADX 25)</legend>
         <div className="flex flex-wrap gap-2">
-          <button type="button" className={positive} disabled={botRunning || !tradingEnabled} onClick={() => void handleStartBot()}>Start bot</button>
+          <button type="button" className={positive} disabled={botRunning || !tradingEnabled || haltedByDrawdown} onClick={() => void handleStartBot()}>Start bot</button>
           <button type="button" className={control} disabled={!botRunning} onClick={() => void handleStopBot()}>Stop bot</button>
           <button type="button" className={danger} disabled={!connected || !isDemo || blocked} onClick={() => void toggleBlocked(true)}>Block all new orders</button>
           <button type="button" className={control} disabled={!connected || !isDemo || !blocked} onClick={() => void toggleBlocked(false)}>Allow orders again</button>
         </div>
-        <p className="mt-2 text-xs text-muted">Runs inside the bridge process and keeps running if you close this tab. Stops automatically when the bridge restarts. Opposite EMA crosses still close the bot’s own position even if new orders are blocked or limits are reached.</p>
+        <p className="mt-2 text-xs text-muted">Runs inside the bridge process and keeps running if you close this tab. Stops automatically on bridge restart or 10% peak drawdown. Opposite 10-bar exits and Friday weekend closes still run even if new orders are blocked or limits are reached.</p>
       </fieldset>
       <fieldset disabled={!connected || busyAction}>
-        <legend className="mb-2 text-sm font-semibold text-muted">Manual demo order · {(state?.lotSize ?? 0.01).toFixed(2)} lot ({state?.symbol ?? 'EURUSDm'})</legend>
+        <legend className="mb-2 text-sm font-semibold text-muted">Manual demo order · {calcLot > 0 ? `${calcLot.toFixed(2)} lot` : 'sizing skipped'} ({state?.symbol ?? 'EURUSDm'})</legend>
         <div className="flex flex-wrap items-center gap-2">
           <button type="button" className={positive} disabled={!canPlaceOrder} onClick={() => setConfirming({ kind: 'order', side: 'Buy' })}>Buy</button>
           <button type="button" className={danger} disabled={!canPlaceOrder} onClick={() => setConfirming({ kind: 'order', side: 'Sell' })}>Sell</button>
-          {connected && <span className={`text-sm font-semibold ${blocked ? 'text-amber' : 'text-muted'}`}>{!isDemo ? 'Real account (disabled)' : !state?.tradingEnabled ? 'Bridge read-only' : blocked ? 'Orders blocked on bridge' : botOpenCount >= maxOpen ? 'Open position limit reached' : tradesToday >= maxTrades ? 'Daily trade limit reached' : dailyLossPct >= maxDailyLossPct ? 'Daily loss limit reached' : 'Ready for demo orders'}</span>}
+          {connected && <span className={`text-sm font-semibold ${blocked || haltedByDrawdown || !newsAllowed || riskSkipReason ? 'text-amber' : 'text-muted'}`}>{!isDemo ? 'Real account (disabled)' : !state?.tradingEnabled ? 'Bridge read-only' : haltedByDrawdown ? 'Halted (10% peak DD)' : blocked ? 'Orders blocked on bridge' : !newsAllowed ? 'News filter paused' : riskSkipReason ? 'Skipped (risk > 1%)' : botOpenCount >= maxOpen ? 'Open position limit reached' : tradesToday >= maxTrades ? 'Daily trade limit reached' : dailyLossPct >= maxDailyLossPct ? 'Daily loss limit reached' : 'Ready for demo orders'}</span>}
         </div>
       </fieldset>
 
       {confirming && <div role="alertdialog" aria-label="Confirm demo order action" className="rounded-lg border border-violet/40 bg-[#241d34] p-3.5">
         <p className="text-sm font-semibold text-ink">
           {confirming.kind === 'order'
-            ? `Place a real MT5 DEMO ${confirming.side} order on ${state?.symbol ?? 'EURUSDm'} (${(state?.lotSize ?? 0.01).toFixed(2)} lot) with ATR stop-loss and take-profit?`
+            ? `Place a real MT5 DEMO ${confirming.side} order on ${state?.symbol ?? 'EURUSDm'} (${calcLot.toFixed(2)} lot, est. risk ${moneyAtRisk.toFixed(2)} ${currency}) with ATR stop-loss and 2R take-profit?`
             : `Close MT5 DEMO position #${confirming.ticket} (${confirming.symbol} ${confirming.side} ${confirming.volume.toFixed(2)} lot)?`}
         </p>
         <div className="mt-3 flex flex-wrap gap-2">
@@ -349,7 +383,7 @@ export default function DemoTradingDesk({
     <section className={card} aria-labelledby="demo-bot-log-title">
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
         <h3 id="demo-bot-log-title" className="text-sm font-semibold">Bot activity log <span className="ml-1 text-muted">({activityLog.length})</span></h3>
-        <span className="rounded-md border border-violet/25 bg-[#29213d] px-2 py-0.5 text-xs font-bold text-violet">EMA 9/21</span>
+        <span className="rounded-md border border-violet/25 bg-[#29213d] px-2 py-0.5 text-xs font-bold text-violet">H4 TREND</span>
       </div>
       <div className="max-h-56 min-h-[5rem] overflow-auto focus-visible:outline-2 focus-visible:outline-violet" tabIndex={0} role="region" aria-label="Bridge bot activity log">
         <table className="w-full min-w-[32rem] text-left text-sm tabular-nums">
@@ -357,7 +391,7 @@ export default function DemoTradingDesk({
             <tr>{['Time (UTC)', 'Event', 'Reason'].map((heading) => <th key={heading} scope="col" className="py-2 pr-3 font-medium last:pr-0">{heading}</th>)}</tr>
           </thead>
           <tbody>
-            {!activityLog.length && <tr><td colSpan={3} className="py-3 text-muted">{connected ? 'No bot activity yet. Start the bot to evaluate closed M15 candles.' : 'Connect MT5 to view bot activity.'}</td></tr>}
+            {!activityLog.length && <tr><td colSpan={3} className="py-3 text-muted">{connected ? 'No bot activity yet. Start the bot to evaluate closed H4 candles.' : 'Connect MT5 to view bot activity.'}</td></tr>}
             {activityLog.map((entry) => {
               const eventClass = entry.level === 'error' ? 'text-rose' : entry.level === 'warn' ? 'text-amber' : 'text-ink'
               return <tr key={entry.id} className="border-b border-line last:border-0">

@@ -53,14 +53,23 @@ export type DemoBotStatus = {
   lastError: string | null
   activityLog: DemoBotActivityEntry[]
 }
+export type DemoRiskPreview = {
+  calculatedLot: number
+  moneyAtRisk: number
+  skipReason: string | null
+  newsAllowed: boolean
+  newsStatus: string
+}
 export type DemoTradingState = {
   tradingEnabled: boolean; blocked: boolean; symbol: string; lotSize: number; magic: number
+  haltedByDrawdown: boolean; peakEquity: number; peakDrawdownPct: number
   positions: DemoPosition[]; botOpenPositions: number; tradesToday: number
   dailyStartEquity: number; dailyLossPct: number
   limits: {
     maxOpenPositions: number; maxTradesPerDay: number; maxDailyLossPct: number
-    maxRiskPerTradePct: number; maxSpreadPoints: number
+    maxPeakDrawdownPct: number; maxRiskPerTradePct: number; maxSpreadPoints: number; maxLotSize: number
   }
+  risk: DemoRiskPreview
   quote: { symbol: string; digits: number; bid: number; ask: number } | null
   earnings: DemoEarnings
   closedCandles: Mt5Candle[]
@@ -70,7 +79,7 @@ export type DemoTradingState = {
   balance?: Mt5Money
   mode: 'demo' | 'real'
 }
-export type DemoActionResult = { status: string; message?: string; retcode?: number; order?: number; deal?: number; ticket?: number; blocked?: boolean; running?: boolean }
+export type DemoActionResult = { status: string; message?: string; retcode?: number; order?: number; deal?: number; ticket?: number; blocked?: boolean; running?: boolean; haltedByDrawdown?: boolean }
 const unavailable = 'The local bridge could not be reached. Open Pipline in its own browser tab on the MT5 PC, confirm the website origin, and allow local network access if prompted.'
 
 class UnauthorizedError extends Error {
@@ -399,15 +408,19 @@ export function useMt5Connection() {
     return {
       tradingEnabled: Boolean(raw.tradingEnabled),
       blocked: Boolean(raw.blocked),
+      haltedByDrawdown: Boolean(raw.haltedByDrawdown),
+      peakEquity: typeof raw.peakEquity === 'number' ? raw.peakEquity : 0,
+      peakDrawdownPct: typeof raw.peakDrawdownPct === 'number' ? raw.peakDrawdownPct : 0,
       symbol: typeof raw.symbol === 'string' ? raw.symbol : 'EURUSDm',
-      lotSize: typeof raw.lotSize === 'number' ? raw.lotSize : 0.01,
+      lotSize: typeof raw.lotSize === 'number' ? raw.lotSize : 0,
       magic: typeof raw.magic === 'number' ? raw.magic : 0,
       positions: raw.positions,
       botOpenPositions: typeof raw.botOpenPositions === 'number' ? raw.botOpenPositions : 0,
       tradesToday: typeof raw.tradesToday === 'number' ? raw.tradesToday : 0,
       dailyStartEquity: typeof raw.dailyStartEquity === 'number' ? raw.dailyStartEquity : 0,
       dailyLossPct: typeof raw.dailyLossPct === 'number' ? raw.dailyLossPct : 0,
-      limits: raw.limits ?? { maxOpenPositions: 1, maxTradesPerDay: 3, maxDailyLossPct: 3, maxRiskPerTradePct: 1, maxSpreadPoints: 30 },
+      limits: raw.limits ?? { maxOpenPositions: 1, maxTradesPerDay: 2, maxDailyLossPct: 3, maxPeakDrawdownPct: 10, maxRiskPerTradePct: 1, maxSpreadPoints: 20, maxLotSize: 0.1 },
+      risk: raw.risk ?? { calculatedLot: 0, moneyAtRisk: 0, skipReason: null, newsAllowed: false, newsStatus: 'News data unavailable.' },
       quote: raw.quote ?? null,
       earnings: raw.earnings,
       closedCandles: raw.closedCandles,
@@ -459,6 +472,14 @@ export function useMt5Connection() {
     return (result && typeof result === 'object' ? result : { status: 'unknown', message: 'Unexpected stop response.' }) as DemoActionResult
   }, [])
 
+  const resetDrawdownHalt = useCallback(async (): Promise<DemoActionResult> => {
+    const active = session.current
+    if (!active) throw new Error('Connect your MT5 account first.')
+    const { login, server, token, protocol } = active
+    const result = await callTool('reset_demo_drawdown_halt', { login, server }, token, AbortSignal.any([active.signal, AbortSignal.timeout(12000)]), protocol)
+    return (result && typeof result === 'object' ? result : { status: 'unknown', message: 'Unexpected reset response.' }) as DemoActionResult
+  }, [])
+
   return {
     connection,
     paired,
@@ -471,6 +492,7 @@ export function useMt5Connection() {
     setDemoOrdersBlocked,
     startDemoBot,
     stopDemoBot,
+    resetDrawdownHalt,
     disconnect: () => { stop(); setConnection({ state: 'idle' }) },
     forgetBrowser: () => {
       stop()
@@ -536,7 +558,7 @@ export function Mt5ConnectedCard({ account, openSetup }: { account: Verified; op
   </section>
 }
 
-export function Mt5Setup({ connection, paired, savedAccount, connect, disconnect, forgetBrowser }: Omit<ReturnType<typeof useMt5Connection>, 'readOverview' | 'readDemoState' | 'placeDemoOrder' | 'closeDemoPosition' | 'setDemoOrdersBlocked' | 'startDemoBot' | 'stopDemoBot'>) {
+export function Mt5Setup({ connection, paired, savedAccount, connect, disconnect, forgetBrowser }: Omit<ReturnType<typeof useMt5Connection>, 'readOverview' | 'readDemoState' | 'placeDemoOrder' | 'closeDemoPosition' | 'setDemoOrdersBlocked' | 'startDemoBot' | 'stopDemoBot' | 'resetDrawdownHalt'>) {
   const [origin, setOrigin] = useState('')
   const [login, setLogin] = useState('')
   const [server, setServer] = useState('')
