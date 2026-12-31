@@ -28,14 +28,109 @@ MAX_PAIR_BODY_BYTES = 256
 PAIR_TIMEOUT_SECONDS = 60.0
 PAIR_RATE_LIMIT_SECONDS = 5.0
 TOKEN_TTL_SECONDS = 30 * 24 * 60 * 60
+SCOPE_READ = "read"
+SCOPE_DEMO_TRADING = "demo_trading"
+
+BOT_MAGIC = 20261231
+DEFAULT_DEMO_SYMBOL = "EURUSDm"
+DEMO_LOT_SIZE = 0.01
+MAX_OPEN_POSITIONS = 1
+MAX_TRADES_PER_DAY = 3
+MAX_DAILY_LOSS_PCT = 0.03
+MAX_RISK_PER_TRADE_PCT = 0.01
+MAX_SPREAD_POINTS = 30
+ATR_PERIOD = 14
+ATR_SL_MULTIPLIER = 1.5
+SL_TP_RR = 2.0
+MAX_REQUEST_IDS = 200
+DEVIATION_POINTS = 20
+
 PAIRS = ("EUR/USD", "GBP/USD", "USD/JPY", "AUD/USD")
 TIMEFRAMES = {"15M": "M15", "1H": "H1", "4H": "H4", "1D": "D1", "1W": "W1"}
+
+RETCODE_MESSAGES = {
+    10004: "Requote from broker.",
+    10006: "Request rejected by broker.",
+    10007: "Request canceled by trader.",
+    10008: "Order placed.",
+    10009: "Order executed.",
+    10010: "Order only partially filled.",
+    10011: "Request processing error.",
+    10012: "Request timed out.",
+    10013: "Invalid order request.",
+    10014: "Invalid volume.",
+    10015: "Invalid price.",
+    10016: "Invalid stop-loss or take-profit distance.",
+    10017: "Trading is disabled for this symbol or account.",
+    10018: "Market is closed.",
+    10019: "Not enough funds to open this position.",
+    10020: "Prices changed.",
+    10021: "No quotes available to process request.",
+    10022: "Invalid expiration.",
+    10023: "Order state changed.",
+    10024: "Too many trade requests.",
+    10025: "No changes in request.",
+    10026: "AutoTrading disabled by broker server.",
+    10027: "AutoTrading disabled in the MT5 terminal.",
+    10028: "Request locked for processing.",
+    10029: "Order or position frozen.",
+    10030: "Unsupported order filling mode.",
+    10031: "No connection to trade server.",
+    10032: "Allowed only for real accounts.",
+    10033: "Order count limit reached.",
+    10034: "Volume limit reached.",
+    10035: "Invalid or prohibited order type.",
+    10036: "Position is already closed.",
+    10038: "Close volume exceeds current position volume.",
+    10039: "A close order already exists for this position.",
+    10040: "Maximum number of positions reached.",
+    10041: "Order activation request rejected.",
+    10042: "Only long positions are allowed.",
+    10043: "Only short positions are allowed.",
+    10044: "Only closing positions is allowed.",
+    10045: "Only FIFO closing is allowed.",
+    10046: "Hedged positions are prohibited.",
+}
+
+DEAL_REASON_LABELS = {
+    0: "desktop",
+    1: "phone",
+    2: "web",
+    3: "bot",
+    4: "stop-loss",
+    5: "take-profit",
+    6: "stop-out",
+}
 
 
 def default_store_path() -> Path:
     local_app_data = os.environ.get("LOCALAPPDATA")
     base = Path(local_app_data) if local_app_data else Path.home() / "AppData" / "Local"
     return base / "TrAIder" / "paired.json"
+
+
+def default_demo_state_path() -> Path:
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    base = Path(local_app_data) if local_app_data else Path.home() / "AppData" / "Local"
+    return base / "TrAIder" / "demo-state.json"
+
+
+def _atomic_write_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(data, indent=2)
+    fd, tmp_name = tempfile.mkstemp(prefix=f"{path.stem}-", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def hash_token(token: str) -> str:
@@ -56,30 +151,18 @@ def load_paired(store_path: Path) -> list[dict[str, Any]]:
                 and isinstance(item.get("origin"), str)
                 and isinstance(item.get("expiresAt"), (int, float))
                 and not isinstance(item.get("expiresAt"), bool)):
+            scope = item.get("scope")
             entries.append({
                 "hash": item["hash"],
                 "origin": item["origin"],
                 "expiresAt": float(item["expiresAt"]),
+                "scope": scope if scope in (SCOPE_READ, SCOPE_DEMO_TRADING) else SCOPE_READ,
             })
     return entries
 
 
 def save_paired(store_path: Path, entries: list[dict[str, Any]]) -> None:
-    store_path.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(entries, indent=2)
-    fd, tmp_name = tempfile.mkstemp(prefix="paired-", suffix=".tmp", dir=str(store_path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_name, store_path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+    _atomic_write_json(store_path, entries)
 
 
 def reset_paired(store_path: Path) -> bool:
@@ -90,13 +173,31 @@ def reset_paired(store_path: Path) -> bool:
         return False
 
 
-def add_paired_token(store_path: Path, origin: str, token: str, now: float, ttl: float = TOKEN_TTL_SECONDS) -> None:
+def add_paired_token(
+    store_path: Path,
+    origin: str,
+    token: str,
+    now: float,
+    ttl: float = TOKEN_TTL_SECONDS,
+    scope: str = SCOPE_READ,
+) -> None:
     entries = [item for item in load_paired(store_path) if item["expiresAt"] > now]
-    entries.append({"hash": hash_token(token), "origin": origin, "expiresAt": now + ttl})
+    entries.append({
+        "hash": hash_token(token),
+        "origin": origin,
+        "expiresAt": now + ttl,
+        "scope": scope if scope in (SCOPE_READ, SCOPE_DEMO_TRADING) else SCOPE_READ,
+    })
     save_paired(store_path, entries)
 
 
-def is_valid_token(store_path: Path, origin: str, auth_header: str, now: float) -> bool:
+def is_valid_token(
+    store_path: Path,
+    origin: str,
+    auth_header: str,
+    now: float,
+    required_scope: str | None = None,
+) -> bool:
     if not auth_header.startswith("Bearer "):
         return False
     token = auth_header[7:]
@@ -106,9 +207,81 @@ def is_valid_token(store_path: Path, origin: str, auth_header: str, now: float) 
     matched = False
     for item in load_paired(store_path):
         if item["origin"] == origin and item["expiresAt"] > now:
+            if required_scope == SCOPE_DEMO_TRADING and item.get("scope") != SCOPE_DEMO_TRADING:
+                continue
             if secrets.compare_digest(item["hash"], presented_hash):
                 matched = True
     return matched
+
+
+def utc_date_str(now: float) -> str:
+    return datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%d")
+
+
+def load_demo_state(state_path: Path) -> dict[str, dict[str, Any]]:
+    try:
+        raw = json.loads(state_path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, OSError, json.JSONDecodeError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, dict)}
+
+
+def save_demo_state(state_path: Path, state: dict[str, dict[str, Any]]) -> None:
+    _atomic_write_json(state_path, state)
+
+
+def _account_key(server: str, login: str) -> str:
+    return f"{server.strip().casefold()}:{login.strip()}"
+
+
+def _get_account_state(
+    all_state: dict[str, dict[str, Any]],
+    key: str,
+    today: str,
+    equity: float | None,
+) -> dict[str, Any]:
+    record = all_state.get(key)
+    if not isinstance(record, dict):
+        record = {
+            "blocked": False,
+            "date": today,
+            "startEquity": equity,
+            "tradesToday": 0,
+            "requestIds": {},
+        }
+        all_state[key] = record
+    if not isinstance(record.get("blocked"), bool):
+        record["blocked"] = False
+    if not isinstance(record.get("requestIds"), dict):
+        record["requestIds"] = {}
+    if record.get("date") != today:
+        record["date"] = today
+        record["startEquity"] = equity
+        record["tradesToday"] = 0
+    elif record.get("startEquity") is None and equity is not None and math.isfinite(equity) and equity > 0:
+        record["startEquity"] = float(equity)
+    if not isinstance(record.get("tradesToday"), int) or isinstance(record.get("tradesToday"), bool):
+        record["tradesToday"] = 0
+    return record
+
+
+def _record_request_result(record: dict[str, Any], request_id: str, result: dict[str, Any]) -> None:
+    req_map = record.setdefault("requestIds", {})
+    req_map[request_id] = result
+    while len(req_map) > MAX_REQUEST_IDS:
+        oldest_key = next(iter(req_map))
+        req_map.pop(oldest_key, None)
+
+
+def _retcode_message(mt5, retcode: int, comment: str = "") -> str:
+    label = RETCODE_MESSAGES.get(retcode)
+    if label:
+        return f"{label} (code {retcode})" if not comment else f"{label} ({comment}, code {retcode})"
+    if retcode == getattr(mt5, "TRADE_RETCODE_DONE", 10009):
+        return f"Order executed (code {retcode})."
+    return f"MT5 returned code {retcode}." if not comment else f"{comment} (code {retcode})"
 
 
 class _StdinPrompter:
@@ -147,14 +320,23 @@ class _StdinPrompter:
         if not future.done():
             future.set_result(line)
 
-    async def prompt(self, origin: str, number: str, timeout: float) -> str | None:
+    async def prompt(self, origin: str, number: str, timeout: float, allow_demo_trading: bool = False) -> str | None:
         loop = asyncio.get_running_loop()
         future: asyncio.Future = loop.create_future()
         token = object()
         with self._lock:
             self._ensure_started()
             self._active = (token, loop, future)
-        print(f"\nPairing request\nWebsite: {origin}\nNumber:  {number}\nAllow? [y/N] ", end="", flush=True)
+        if allow_demo_trading:
+            print(
+                f"\nPairing request (DEMO TRADING ENABLED)\n"
+                f"WARNING: Approving this browser allows REAL ORDERS on your MT5 DEMO account.\n"
+                f"Real and contest accounts are always refused.\n"
+                f"Website: {origin}\nNumber:  {number}\nAllow demo trading? [y/N] ",
+                end="", flush=True,
+            )
+        else:
+            print(f"\nPairing request\nWebsite: {origin}\nNumber:  {number}\nAllow? [y/N] ", end="", flush=True)
         try:
             return await asyncio.wait_for(future, timeout=timeout)
         except asyncio.TimeoutError:
@@ -274,11 +456,272 @@ def read_overview(mt5, account, pair: str, period: str) -> dict[str, Any]:
             "candles": sorted(candles, key=lambda bar: bar["time"])}}
 
 
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    try:
+        num = float(value)
+        return num if math.isfinite(num) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _compute_atr(rates, period: int = ATR_PERIOD) -> float | None:
+    if rates is None or len(rates) < period + 1:
+        return None
+    bars = sorted(rates, key=lambda bar: int(bar["time"]))
+    trs = []
+    for i in range(1, len(bars)):
+        high = float(bars[i]["high"])
+        low = float(bars[i]["low"])
+        prev_close = float(bars[i - 1]["close"])
+        tr = max(high - low, abs(high - prev_close), abs(low - prev_close))
+        if not math.isfinite(tr) or tr < 0:
+            return None
+        trs.append(tr)
+    if len(trs) < period:
+        return None
+    atr = sum(trs[-period:]) / period
+    return atr if math.isfinite(atr) and atr > 0 else None
+
+
+def _count_bot_entries_today(deals, today_start_ts: float) -> int:
+    seen_positions = set()
+    for deal in (deals or ()):
+        if (deal.type in (0, 1)
+                and getattr(deal, "entry", None) == 0
+                and getattr(deal, "magic", None) == BOT_MAGIC
+                and getattr(deal, "position_id", 0) > 0
+                and getattr(deal, "time", 0) >= today_start_ts):
+            seen_positions.add(deal.position_id)
+    return len(seen_positions)
+
+
+def _summarize_earnings_and_log(deals, open_positions, digits: int, bot_magic: int = BOT_MAGIC) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    precision = Decimal(1).scaleb(-digits)
+    trading_deals = [d for d in (deals or ()) if d.type in (0, 1) and d.position_id > 0]
+    bot_position_ids = {d.position_id for d in trading_deals if getattr(d, "magic", None) == bot_magic}
+
+    closed_account = Decimal("0")
+    closed_bot = Decimal("0")
+    for deal in trading_deals:
+        net = sum(
+            Decimal(str(_safe_float(val)))
+            for val in (deal.profit, deal.commission, deal.swap, deal.fee)
+        )
+        closed_account += net
+        if deal.position_id in bot_position_ids:
+            closed_bot += net
+
+    open_total = sum(
+        (Decimal(str(_safe_float(getattr(pos, "profit", 0.0))))
+         + Decimal(str(_safe_float(getattr(pos, "swap", 0.0))))
+         for pos in (open_positions or ())),
+        Decimal("0"),
+    )
+
+    log_entries: list[dict[str, Any]] = []
+    ordered_deals = sorted(trading_deals, key=lambda d: (getattr(d, "time_msc", getattr(d, "time", 0)), d.ticket), reverse=True)
+    for deal in ordered_deals[:50]:
+        entry_type = getattr(deal, "entry", None)
+        side = "Buy" if deal.type == 0 else "Sell"
+        managed = deal.position_id in bot_position_ids or getattr(deal, "magic", None) == bot_magic
+        deal_time = int(getattr(deal, "time", 0) or (getattr(deal, "time_msc", 0) // 1000))
+        net = sum(
+            Decimal(str(_safe_float(val)))
+            for val in (deal.profit, deal.commission, deal.swap, deal.fee)
+        ).quantize(precision)
+        if entry_type == 0:
+            event = "Bot opened" if managed else "Opened"
+            pnl_value = None
+        elif entry_type in (1, 3):
+            reason = getattr(deal, "reason", None)
+            reason_label = DEAL_REASON_LABELS.get(reason)
+            event = f"Closed ({reason_label})" if reason_label else "Closed"
+            pnl_value = float(net)
+        elif entry_type == 2:
+            event = "Reversed"
+            pnl_value = float(net)
+        else:
+            event = "Trade"
+            pnl_value = float(net)
+        log_entries.append({
+            "ticket": int(deal.ticket),
+            "positionId": int(deal.position_id),
+            "time": deal_time,
+            "symbol": str(getattr(deal, "symbol", "")),
+            "event": event,
+            "side": side,
+            "volume": float(_safe_float(getattr(deal, "volume", 0.0))),
+            "price": float(_safe_float(getattr(deal, "price", 0.0))),
+            "profit": pnl_value,
+            "managed": managed,
+        })
+
+    earnings = {
+        "closedAccount": float(closed_account.quantize(precision)),
+        "closedBot": float(closed_bot.quantize(precision)),
+        "openTotal": float(open_total.quantize(precision)),
+    }
+    return earnings, log_entries
+
+
+def _format_positions(positions, bot_magic: int = BOT_MAGIC) -> list[dict[str, Any]]:
+    formatted = []
+    for pos in (positions or ()):
+        pos_type = getattr(pos, "type", 0)
+        formatted.append({
+            "ticket": int(pos.ticket),
+            "symbol": str(pos.symbol),
+            "side": "Buy" if pos_type == 0 else "Sell",
+            "volume": float(_safe_float(pos.volume)),
+            "openPrice": float(_safe_float(getattr(pos, "price_open", 0.0))),
+            "currentPrice": float(_safe_float(getattr(pos, "price_current", 0.0))),
+            "sl": float(_safe_float(getattr(pos, "sl", 0.0))),
+            "tp": float(_safe_float(getattr(pos, "tp", 0.0))),
+            "profit": float(_safe_float(getattr(pos, "profit", 0.0))),
+            "swap": float(_safe_float(getattr(pos, "swap", 0.0))),
+            "time": int(getattr(pos, "time", 0)),
+            "magic": int(getattr(pos, "magic", 0)),
+            "managed": int(getattr(pos, "magic", 0)) == bot_magic,
+        })
+    return formatted
+
+
+def _get_symbol_for_trading(mt5, name: str):
+    info = mt5.symbol_info(name)
+    if info is None:
+        return None
+    if not getattr(info, "visible", True) and not mt5.symbol_select(name, True):
+        return None
+    return info
+
+
+def _resolve_filling_mode(mt5, info) -> int:
+    filling_mode = getattr(info, "filling_mode", 0)
+    if filling_mode & 2:
+        return getattr(mt5, "ORDER_FILLING_IOC", 1)
+    if filling_mode & 1:
+        return getattr(mt5, "ORDER_FILLING_FOK", 0)
+    return getattr(mt5, "ORDER_FILLING_RETURN", 2)
+
+
+def _check_and_send(mt5, request: dict[str, Any]) -> dict[str, Any]:
+    check = mt5.order_check(request)
+    if check is None:
+        return {"status": "order_check_failed", "message": "MT5 order_check returned no result."}
+    check_code = int(getattr(check, "retcode", -1))
+    check_done = getattr(mt5, "TRADE_RETCODE_DONE", 10009)
+    if check_code not in (0, check_done):
+        return {
+            "status": "order_check_failed",
+            "retcode": check_code,
+            "message": _retcode_message(mt5, check_code, str(getattr(check, "comment", "") or "")),
+        }
+
+    result = mt5.order_send(request)
+    if result is None:
+        return {"status": "order_send_failed", "message": "MT5 order_send returned no result."}
+    retcode = int(getattr(result, "retcode", -1))
+    done_codes = {
+        getattr(mt5, "TRADE_RETCODE_DONE", 10009),
+        getattr(mt5, "TRADE_RETCODE_PLACED", 10008),
+    }
+    if retcode not in done_codes:
+        return {
+            "status": "order_failed",
+            "retcode": retcode,
+            "message": _retcode_message(mt5, retcode, str(getattr(result, "comment", "") or "")),
+        }
+    return {
+        "status": "ok",
+        "retcode": retcode,
+        "order": int(getattr(result, "order", 0) or 0),
+        "deal": int(getattr(result, "deal", 0) or 0),
+        "price": float(_safe_float(getattr(result, "price", request.get("price", 0.0)))),
+        "volume": float(_safe_float(getattr(result, "volume", request.get("volume", DEMO_LOT_SIZE)))),
+        "message": _retcode_message(mt5, retcode, str(getattr(result, "comment", "") or "")),
+    }
+
+
+def _read_demo_state_inner(
+    mt5,
+    account,
+    *,
+    state_record: dict[str, Any],
+    allow_demo_trading: bool,
+    demo_symbol: str,
+    now: float,
+) -> dict[str, Any]:
+    digits = account.currency_digits if 0 <= account.currency_digits <= 8 else 2
+    end = datetime.fromtimestamp(now, tz=timezone.utc) + timedelta(minutes=1)
+    deals = mt5.history_deals_get(datetime(1970, 1, 1, tzinfo=timezone.utc), end)
+    positions = mt5.positions_get()
+    today_dt = datetime.fromtimestamp(now, tz=timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    mt5_entries_today = _count_bot_entries_today(deals, today_dt.timestamp())
+    trades_today = max(int(state_record.get("tradesToday", 0)), mt5_entries_today)
+
+    earnings, decision_log = _summarize_earnings_and_log(deals, positions, digits, BOT_MAGIC)
+    formatted_positions = _format_positions(positions, BOT_MAGIC)
+    bot_open_count = sum(1 for p in formatted_positions if p["managed"])
+
+    quote = None
+    info = _get_symbol_for_trading(mt5, demo_symbol)
+    if info is not None:
+        tick = mt5.symbol_info_tick(demo_symbol)
+        if tick is not None and math.isfinite(tick.bid) and math.isfinite(tick.ask) and 0 < tick.bid <= tick.ask:
+            quote = {
+                "symbol": demo_symbol,
+                "digits": int(getattr(info, "digits", 5)),
+                "bid": float(tick.bid),
+                "ask": float(tick.ask),
+            }
+
+    # Fetch closed candles only (start_pos=1 skips the currently forming bar).
+    rates = mt5.copy_rates_from_pos(demo_symbol, getattr(mt5, "TIMEFRAME_M15", 15), 1, 30)
+    closed_candles = [] if rates is None else [
+        {"time": int(bar["time"]), "open": float(bar["open"]), "high": float(bar["high"]),
+         "low": float(bar["low"]), "close": float(bar["close"]), "volume": int(bar["tick_volume"])}
+        for bar in sorted(rates, key=lambda b: int(b["time"]))
+    ]
+
+    equity = _safe_float(getattr(account, "equity", 0.0))
+    start_equity = state_record.get("startEquity")
+    daily_loss_pct = 0.0
+    if isinstance(start_equity, (int, float)) and start_equity > 0:
+        daily_loss_pct = max(0.0, (float(start_equity) - equity) / float(start_equity))
+
+    return {
+        "tradingEnabled": bool(allow_demo_trading),
+        "blocked": bool(state_record.get("blocked", False)),
+        "symbol": demo_symbol,
+        "lotSize": DEMO_LOT_SIZE,
+        "magic": BOT_MAGIC,
+        "positions": formatted_positions,
+        "botOpenPositions": bot_open_count,
+        "tradesToday": trades_today,
+        "dailyStartEquity": float(start_equity) if isinstance(start_equity, (int, float)) else equity,
+        "dailyLossPct": round(daily_loss_pct * 100.0, 2),
+        "limits": {
+            "maxOpenPositions": MAX_OPEN_POSITIONS,
+            "maxTradesPerDay": MAX_TRADES_PER_DAY,
+            "maxDailyLossPct": MAX_DAILY_LOSS_PCT * 100.0,
+            "maxRiskPerTradePct": MAX_RISK_PER_TRADE_PCT * 100.0,
+            "maxSpreadPoints": MAX_SPREAD_POINTS,
+        },
+        "quote": quote,
+        "earnings": {**earnings, "currency": account.currency[:16], "digits": digits},
+        "closedCandles": closed_candles,
+        "decisionLog": decision_log,
+    }
+
+
 def create_bridge(
     mt5,
     origin: str,
     *,
+    allow_demo_trading: bool = False,
+    demo_symbol: str = DEFAULT_DEMO_SYMBOL,
     store_path: Path | None = None,
+    demo_state_path: Path | None = None,
     prompt_fn: Callable[[str, str], str] | None = None,
     pair_timeout: float = PAIR_TIMEOUT_SECONDS,
     rate_limit_seconds: float = PAIR_RATE_LIMIT_SECONDS,
@@ -290,11 +733,14 @@ def create_bridge(
     from starlette.responses import JSONResponse, Response
 
     resolved_store = store_path if store_path is not None else default_store_path()
+    resolved_demo_state = demo_state_path if demo_state_path is not None else default_demo_state_path()
     store_lock = Lock()
+    demo_state_lock = Lock()
     pair_state_lock = Lock()
     pair_pending = False
     last_pair_attempt: float | None = None
     stdin_prompter = _StdinPrompter()
+    required_scope = SCOPE_DEMO_TRADING if allow_demo_trading else None
 
     host_header = f"{HOST}:{PORT}"
     mcp = FastMCP(
@@ -321,6 +767,260 @@ def create_bridge(
         with terminal_lock:
             return verify_account(mt5, login.strip(), server.strip(),
                                   lambda account: read_overview(mt5, account, pair, period))
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False))
+    def get_demo_trading_state(login: str, server: str) -> dict[str, Any]:
+        """Read live MT5 positions, separated earnings, closed candles, limits, and deal log."""
+        clean_login = login.strip()
+        clean_server = server.strip()
+        now = now_fn()
+        today = utc_date_str(now)
+        key = _account_key(clean_server, clean_login)
+
+        def read(account):
+            equity = _safe_float(getattr(account, "equity", 0.0), 0.0)
+            with demo_state_lock:
+                all_state = load_demo_state(resolved_demo_state)
+                record = _get_account_state(all_state, key, today, equity if equity > 0 else None)
+                save_demo_state(resolved_demo_state, all_state)
+                record_copy = json.loads(json.dumps(record))
+            return _read_demo_state_inner(
+                mt5, account,
+                state_record=record_copy,
+                allow_demo_trading=allow_demo_trading,
+                demo_symbol=demo_symbol,
+                now=now,
+            )
+
+        with terminal_lock:
+            return verify_account(mt5, clean_login, clean_server, read)
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False))
+    def set_demo_orders_blocked(login: str, server: str, blocked: bool) -> dict[str, Any]:
+        """Enable or disable the bridge-enforced kill-switch for new demo orders."""
+        clean_login = login.strip()
+        clean_server = server.strip()
+        if not isinstance(blocked, bool):
+            return {"status": "invalid_request", "message": "blocked must be a boolean."}
+        now = now_fn()
+        today = utc_date_str(now)
+        key = _account_key(clean_server, clean_login)
+
+        def apply_block(account):
+            equity = _safe_float(getattr(account, "equity", 0.0), 0.0)
+            with demo_state_lock:
+                all_state = load_demo_state(resolved_demo_state)
+                record = _get_account_state(all_state, key, today, equity if equity > 0 else None)
+                record["blocked"] = blocked
+                save_demo_state(resolved_demo_state, all_state)
+            return {"status": "ok", "blocked": blocked}
+
+        with terminal_lock:
+            return verify_account(mt5, clean_login, clean_server, apply_block)
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True))
+    def place_demo_order(login: str, server: str, side: str, request_id: str) -> dict[str, Any]:
+        """Place a fixed 0.01 lot market order on a verified MT5 DEMO account with ATR SL/TP."""
+        if not allow_demo_trading:
+            return {"status": "trading_disabled", "message": "Restart the bridge with --allow-demo-trading to enable demo orders."}
+        clean_login = login.strip()
+        clean_server = server.strip()
+        clean_req = request_id.strip() if isinstance(request_id, str) else ""
+        if not clean_req or len(clean_req) > 64:
+            return {"status": "invalid_request_id", "message": "A unique request_id (1-64 chars) is required."}
+        if side not in ("Buy", "Sell"):
+            return {"status": "invalid_side", "message": "Side must be Buy or Sell."}
+
+        now = now_fn()
+        today = utc_date_str(now)
+        key = _account_key(clean_server, clean_login)
+
+        def execute(account):
+            # Hard refusal for real and contest accounts with no override.
+            if account.trade_mode != mt5.ACCOUNT_TRADE_MODE_DEMO:
+                return {"status": "demo_only", "message": "Orders are strictly allowed on MT5 DEMO accounts only."}
+
+            equity = _safe_float(getattr(account, "equity", 0.0), 0.0)
+            if equity <= 0:
+                return {"status": "invalid_equity", "message": "MT5 did not report a positive account equity."}
+
+            with demo_state_lock:
+                all_state = load_demo_state(resolved_demo_state)
+                record = _get_account_state(all_state, key, today, equity)
+                if clean_req in record.get("requestIds", {}):
+                    return {"status": "duplicate_request", "message": "Repeated request_id ignored."}
+                if record.get("blocked"):
+                    return {"status": "orders_blocked", "message": "New orders are blocked in the bridge."}
+
+                start_equity = record.get("startEquity")
+                if isinstance(start_equity, (int, float)) and start_equity > 0:
+                    loss_pct = (float(start_equity) - equity) / float(start_equity)
+                    if loss_pct >= MAX_DAILY_LOSS_PCT:
+                        return {"status": "daily_loss_limit", "message": "Daily 3% equity loss limit reached."}
+
+                open_positions = mt5.positions_get() or ()
+                bot_open = [p for p in open_positions if int(getattr(p, "magic", 0)) == BOT_MAGIC]
+                if len(bot_open) >= MAX_OPEN_POSITIONS:
+                    return {"status": "position_limit", "message": "Maximum of 1 open bot position reached."}
+
+                today_dt = datetime.fromtimestamp(now, tz=timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+                end_dt = datetime.fromtimestamp(now, tz=timezone.utc) + timedelta(minutes=1)
+                deals = mt5.history_deals_get(today_dt, end_dt) or ()
+                trades_today = max(int(record.get("tradesToday", 0)), _count_bot_entries_today(deals, today_dt.timestamp()))
+                if trades_today >= MAX_TRADES_PER_DAY:
+                    return {"status": "daily_trade_limit", "message": "Daily limit of 3 trades reached."}
+
+                info = _get_symbol_for_trading(mt5, demo_symbol)
+                if info is None:
+                    return {"status": "symbol_unavailable", "message": f"Symbol {demo_symbol} is unavailable in MT5."}
+                tick = mt5.symbol_info_tick(demo_symbol)
+                if tick is None or not (math.isfinite(tick.bid) and math.isfinite(tick.ask) and 0 < tick.bid <= tick.ask):
+                    return {"status": "quote_unavailable", "message": f"No valid bid/ask quote for {demo_symbol}."}
+
+                point = _safe_float(getattr(info, "point", 0.0))
+                digits = int(getattr(info, "digits", 5))
+                if point <= 0:
+                    return {"status": "invalid_symbol", "message": f"Invalid point size for {demo_symbol}."}
+                spread_points = (tick.ask - tick.bid) / point
+                if spread_points > MAX_SPREAD_POINTS:
+                    return {"status": "spread_too_wide", "message": f"Spread ({spread_points:.1f} pts) exceeds limit ({MAX_SPREAD_POINTS} pts)."}
+
+                rates = mt5.copy_rates_from_pos(demo_symbol, getattr(mt5, "TIMEFRAME_M15", 15), 1, ATR_PERIOD + 2)
+                atr = _compute_atr(rates, ATR_PERIOD)
+                if atr is None:
+                    return {"status": "volatility_unavailable", "message": "Not enough closed candles to compute ATR stop-loss."}
+
+                stops_level = max(int(getattr(info, "trade_stops_level", 0) or 0), int(getattr(info, "trade_freeze_level", 0) or 0))
+                min_stop_dist = stops_level * point
+                sl_dist = max(atr * ATR_SL_MULTIPLIER, min_stop_dist)
+                tp_dist = max(sl_dist * SL_TP_RR, min_stop_dist)
+
+                tick_value = _safe_float(getattr(info, "trade_tick_value", 0.0))
+                tick_size = _safe_float(getattr(info, "trade_tick_size", point))
+                if tick_value <= 0 or tick_size <= 0:
+                    return {"status": "invalid_symbol", "message": "Invalid symbol tick value for risk calculation."}
+                risk_at_stop = (sl_dist / tick_size) * tick_value * DEMO_LOT_SIZE
+                if risk_at_stop > equity * MAX_RISK_PER_TRADE_PCT:
+                    return {"status": "risk_limit_exceeded", "message": f"Estimated risk at stop ({risk_at_stop:.2f}) exceeds 1% of equity."}
+
+                entry_price = float(tick.ask if side == "Buy" else tick.bid)
+                if side == "Buy":
+                    sl_price = round(entry_price - sl_dist, digits)
+                    tp_price = round(entry_price + tp_dist, digits)
+                    order_type = getattr(mt5, "ORDER_TYPE_BUY", 0)
+                else:
+                    sl_price = round(entry_price + sl_dist, digits)
+                    tp_price = round(entry_price - tp_dist, digits)
+                    order_type = getattr(mt5, "ORDER_TYPE_SELL", 1)
+
+                request = {
+                    "action": getattr(mt5, "TRADE_ACTION_DEAL", 1),
+                    "symbol": demo_symbol,
+                    "volume": DEMO_LOT_SIZE,
+                    "type": order_type,
+                    "price": round(entry_price, digits),
+                    "sl": sl_price,
+                    "tp": tp_price,
+                    "deviation": DEVIATION_POINTS,
+                    "magic": BOT_MAGIC,
+                    "comment": f"TrAIder:{clean_req[:16]}",
+                    "type_time": getattr(mt5, "ORDER_TIME_GTC", 0),
+                    "type_filling": _resolve_filling_mode(mt5, info),
+                }
+
+                # Record request_id before sending to prevent duplicate execution if interrupted.
+                _record_request_result(record, clean_req, {"status": "in_progress"})
+                save_demo_state(resolved_demo_state, all_state)
+
+                outcome = _check_and_send(mt5, request)
+                outcome["side"] = side
+                outcome["symbol"] = demo_symbol
+                outcome["sl"] = sl_price
+                outcome["tp"] = tp_price
+                outcome["volume"] = DEMO_LOT_SIZE
+                if outcome.get("status") == "ok":
+                    record["tradesToday"] = trades_today + 1
+                _record_request_result(record, clean_req, outcome)
+                save_demo_state(resolved_demo_state, all_state)
+                return outcome
+
+        with terminal_lock:
+            return verify_account(mt5, clean_login, clean_server, execute)
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True))
+    def close_demo_position(login: str, server: str, ticket: int, request_id: str) -> dict[str, Any]:
+        """Close an open MT5 DEMO position owned by this bot's magic number."""
+        if not allow_demo_trading:
+            return {"status": "trading_disabled", "message": "Restart the bridge with --allow-demo-trading to enable demo orders."}
+        clean_login = login.strip()
+        clean_server = server.strip()
+        clean_req = request_id.strip() if isinstance(request_id, str) else ""
+        if not clean_req or len(clean_req) > 64:
+            return {"status": "invalid_request_id", "message": "A unique request_id (1-64 chars) is required."}
+        if not isinstance(ticket, int) or isinstance(ticket, bool) or ticket <= 0:
+            return {"status": "invalid_ticket", "message": "Position ticket must be a positive integer."}
+
+        now = now_fn()
+        today = utc_date_str(now)
+        key = _account_key(clean_server, clean_login)
+
+        def execute_close(account):
+            if account.trade_mode != mt5.ACCOUNT_TRADE_MODE_DEMO:
+                return {"status": "demo_only", "message": "Orders are strictly allowed on MT5 DEMO accounts only."}
+
+            equity = _safe_float(getattr(account, "equity", 0.0), 0.0)
+            with demo_state_lock:
+                all_state = load_demo_state(resolved_demo_state)
+                record = _get_account_state(all_state, key, today, equity if equity > 0 else None)
+                if clean_req in record.get("requestIds", {}):
+                    return {"status": "duplicate_request", "message": "Repeated request_id ignored."}
+
+                positions = mt5.positions_get(ticket=ticket)
+                if not positions:
+                    positions = [p for p in (mt5.positions_get() or ()) if int(p.ticket) == ticket]
+                if not positions:
+                    return {"status": "position_not_found", "message": f"Open position {ticket} was not found."}
+                pos = positions[0]
+                if int(getattr(pos, "magic", 0)) != BOT_MAGIC:
+                    return {"status": "unmanaged_position", "message": "Refused: this position was not opened by the TrAIder bot."}
+
+                info = _get_symbol_for_trading(mt5, pos.symbol)
+                if info is None:
+                    return {"status": "symbol_unavailable", "message": f"Symbol {pos.symbol} is unavailable in MT5."}
+                tick = mt5.symbol_info_tick(pos.symbol)
+                if tick is None or not (math.isfinite(tick.bid) and math.isfinite(tick.ask) and 0 < tick.bid <= tick.ask):
+                    return {"status": "quote_unavailable", "message": f"No valid bid/ask quote for {pos.symbol}."}
+
+                digits = int(getattr(info, "digits", 5))
+                is_buy = int(getattr(pos, "type", 0)) == 0
+                close_type = getattr(mt5, "ORDER_TYPE_SELL", 1) if is_buy else getattr(mt5, "ORDER_TYPE_BUY", 0)
+                close_price = float(tick.bid if is_buy else tick.ask)
+
+                request = {
+                    "action": getattr(mt5, "TRADE_ACTION_DEAL", 1),
+                    "position": int(pos.ticket),
+                    "symbol": pos.symbol,
+                    "volume": float(pos.volume),
+                    "type": close_type,
+                    "price": round(close_price, digits),
+                    "deviation": DEVIATION_POINTS,
+                    "magic": BOT_MAGIC,
+                    "comment": f"TrAIderClose:{clean_req[:12]}",
+                    "type_time": getattr(mt5, "ORDER_TIME_GTC", 0),
+                    "type_filling": _resolve_filling_mode(mt5, info),
+                }
+
+                _record_request_result(record, clean_req, {"status": "in_progress"})
+                save_demo_state(resolved_demo_state, all_state)
+
+                outcome = _check_and_send(mt5, request)
+                outcome["ticket"] = int(pos.ticket)
+                _record_request_result(record, clean_req, outcome)
+                save_demo_state(resolved_demo_state, all_state)
+                return outcome
+
+        with terminal_lock:
+            return verify_account(mt5, clean_login, clean_server, execute_close)
 
     app = mcp.streamable_http_app()
 
@@ -416,7 +1116,7 @@ def create_bridge(
             if prompt_fn is not None:
                 answer = await run_custom_prompt(origin, number)
             else:
-                answer = await stdin_prompter.prompt(origin, number, pair_timeout)
+                answer = await stdin_prompter.prompt(origin, number, pair_timeout, allow_demo_trading=allow_demo_trading)
         finally:
             with pair_state_lock:
                 pair_pending = False
@@ -429,8 +1129,9 @@ def create_bridge(
             return
 
         token = secrets.token_urlsafe(32)
+        scope_value = SCOPE_DEMO_TRADING if allow_demo_trading else SCOPE_READ
         with store_lock:
-            add_paired_token(resolved_store, origin, token, now_fn())
+            add_paired_token(resolved_store, origin, token, now_fn(), scope=scope_value)
         await JSONResponse({"token": token}, status_code=200, headers=cors)(scope, receive, send)
 
     async def guarded(scope, receive, send):
@@ -463,7 +1164,7 @@ def create_bridge(
             return
         auth_header = headers.get(b"authorization", b"").decode("latin-1")
         with store_lock:
-            valid = is_valid_token(resolved_store, origin, auth_header, now_fn())
+            valid = is_valid_token(resolved_store, origin, auth_header, now_fn(), required_scope=required_scope)
         if not valid:
             await JSONResponse({"error": "Unauthorized. Approve this browser in the bridge window."}, status_code=401, headers=cors)(scope, receive, send)
             return
@@ -477,12 +1178,15 @@ def create_bridge(
 
         await app(scope, receive, send_with_cors)
 
+    guarded._mcp = mcp  # type: ignore[attr-defined]
     return guarded
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Pipline read-only Exness MT5 MCP bridge")
+    parser = argparse.ArgumentParser(description="Pipline Exness MT5 MCP bridge (read-only by default; optional demo-only trading)")
     parser.add_argument("--origin", help="Exact HTTPS origin shown in Pipline")
+    parser.add_argument("--allow-demo-trading", action="store_true",
+                        help="Allow REAL orders on MT5 DEMO accounts only (real/contest always refused)")
     parser.add_argument("--reset", action="store_true", help="Revoke all paired browsers and exit")
     args = parser.parse_args()
     if args.reset:
@@ -499,8 +1203,9 @@ def main():
     import MetaTrader5 as mt5
     import uvicorn
 
-    app = create_bridge(mt5, origin)
-    print(f"\nPipline MT5 Bridge · {origin}\n"
+    app = create_bridge(mt5, origin, allow_demo_trading=args.allow_demo_trading)
+    mode_label = "DEMO TRADING ENABLED (real/contest refused)" if args.allow_demo_trading else "READ ONLY"
+    print(f"\nPipline MT5 Bridge · {origin} · {mode_label}\n"
           "Ready for one-time browser pairing approval. Keep this window open.\n", flush=True)
     uvicorn.run(app, host=HOST, port=PORT, access_log=False)
 

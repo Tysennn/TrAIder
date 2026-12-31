@@ -337,6 +337,330 @@ class PairingTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertFalse(paired_file.exists())
 
+    def test_read_only_token_rejected_when_demo_trading_enabled(self):
+        ro_token = "read-only-token-value"
+        bridge["add_paired_token"](self.store, ORIGIN, ro_token, self.now, scope="read")
+        app = self.make_app(allow_demo_trading=True, prompt_fn=lambda _o, _n: "y")
+
+        status, _h, _b = asyncio.run(asgi_request(
+            app, "POST", "/mcp", headers={"authorization": f"Bearer {ro_token}"}, body=b"{}",
+        ))
+        self.assertEqual(status, 401)
+
+        pair_status, _h2, pair_body = asyncio.run(asgi_request(
+            app, "POST", "/pair",
+            headers={"content-type": "application/json"},
+            body=b'{"number":"5678"}',
+        ))
+        self.assertEqual(pair_status, 200)
+        new_token = json.loads(pair_body)["token"]
+        self.assertTrue(bridge["is_valid_token"](self.store, ORIGIN, f"Bearer {new_token}", self.now, required_scope="demo_trading"))
+        self.assertFalse(bridge["is_valid_token"](self.store, ORIGIN, f"Bearer {ro_token}", self.now, required_scope="demo_trading"))
+
+
+def make_rates(base=1.1000, step=0.0005, count=20, start_time=1_700_000_000):
+    bars = []
+    for i in range(count):
+        open_p = base + (i * 0.00005)
+        bars.append({
+            "time": start_time + i * 900,
+            "open": open_p,
+            "high": open_p + step,
+            "low": open_p - step,
+            "close": open_p + 0.0001,
+            "tick_volume": 100 + i,
+        })
+    return bars
+
+
+class FakeMt5:
+    ACCOUNT_TRADE_MODE_DEMO = 0
+    ACCOUNT_TRADE_MODE_REAL = 2
+    ACCOUNT_TRADE_MODE_CONTEST = 1
+    TRADE_ACTION_DEAL = 1
+    ORDER_TYPE_BUY = 0
+    ORDER_TYPE_SELL = 1
+    ORDER_TIME_GTC = 0
+    ORDER_FILLING_FOK = 0
+    ORDER_FILLING_IOC = 1
+    ORDER_FILLING_RETURN = 2
+    TRADE_RETCODE_DONE = 10009
+    TRADE_RETCODE_PLACED = 10008
+    TIMEFRAME_M15 = 15
+
+    def __init__(self, *, trade_mode=0, equity=10000.0, balance=10000.0,
+                 bid=1.10000, ask=1.10010, stops_level=10, freeze_level=0,
+                 tick_value=1.0, tick_size=0.00001, positions=None, deals=None,
+                 rates=None, check_retcode=0, send_retcode=10009, send_comment="ok"):
+        self.trade_mode = trade_mode
+        self.equity = equity
+        self.balance = balance
+        self.bid = bid
+        self.ask = ask
+        self.stops_level = stops_level
+        self.freeze_level = freeze_level
+        self.tick_value = tick_value
+        self.tick_size = tick_size
+        self.positions = list(positions or [])
+        self.deals = list(deals or [])
+        self.rates = make_rates() if rates is None else rates
+        self.check_retcode = check_retcode
+        self.send_retcode = send_retcode
+        self.send_comment = send_comment
+        self.check_calls = []
+        self.send_calls = []
+
+    def initialize(self, **_):
+        return True
+
+    def shutdown(self):
+        return None
+
+    def terminal_info(self):
+        return Row(connected=True)
+
+    def account_info(self):
+        return Row(
+            login=12345678,
+            server="Exness-MT5Trial",
+            company="Exness Technologies Ltd",
+            trade_mode=self.trade_mode,
+            currency="USD",
+            currency_digits=2,
+            equity=self.equity,
+            balance=self.balance,
+        )
+
+    def symbol_info(self, name):
+        if name != "EURUSDm":
+            return None
+        return Row(
+            name=name,
+            visible=True,
+            digits=5,
+            point=0.00001,
+            trade_stops_level=self.stops_level,
+            trade_freeze_level=self.freeze_level,
+            trade_tick_value=self.tick_value,
+            trade_tick_size=self.tick_size,
+            filling_mode=2,
+        )
+
+    def symbol_select(self, *_):
+        return True
+
+    def symbol_info_tick(self, _name):
+        return Row(bid=self.bid, ask=self.ask)
+
+    def copy_rates_from_pos(self, *_):
+        return self.rates
+
+    def positions_get(self, ticket=None):
+        if ticket is not None:
+            return [p for p in self.positions if p.ticket == ticket]
+        return list(self.positions)
+
+    def history_deals_get(self, *_):
+        return list(self.deals)
+
+    def order_check(self, request):
+        self.check_calls.append(request)
+        return Row(retcode=self.check_retcode, comment="checked")
+
+    def order_send(self, request):
+        self.send_calls.append(request)
+        return Row(
+            retcode=self.send_retcode,
+            order=9001,
+            deal=8001,
+            price=request["price"],
+            volume=request["volume"],
+            comment=self.send_comment,
+        )
+
+
+def call_mcp_tool(guarded_app, name, args):
+    mcp = guarded_app._mcp
+    tool = mcp._tool_manager.get_tool(name)
+    return tool.fn(**args)
+
+
+class DemoTradingTests(unittest.TestCase):
+    LOGIN = "12345678"
+    SERVER = "Exness-MT5Trial"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = Path(self.tmp.name) / "paired.json"
+        self.demo_state = Path(self.tmp.name) / "demo-state.json"
+        self.now = 1_700_000_000.0
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def make_bridge(self, mt5, *, allow_demo_trading=True):
+        return bridge["create_bridge"](
+            mt5,
+            ORIGIN,
+            allow_demo_trading=allow_demo_trading,
+            store_path=self.store,
+            demo_state_path=self.demo_state,
+            now_fn=lambda: self.now,
+        )
+
+    def test_refuses_when_demo_trading_flag_is_off(self):
+        mt5 = FakeMt5()
+        app = self.make_bridge(mt5, allow_demo_trading=False)
+        res = call_mcp_tool(app, "place_demo_order", {"login": self.LOGIN, "server": self.SERVER, "side": "Buy", "request_id": "r1"})
+        self.assertEqual(res["status"], "trading_disabled")
+        self.assertEqual(mt5.send_calls, [])
+
+    def test_refuses_real_and_contest_accounts(self):
+        for mode in (FakeMt5.ACCOUNT_TRADE_MODE_REAL, FakeMt5.ACCOUNT_TRADE_MODE_CONTEST):
+            with self.subTest(mode=mode):
+                mt5 = FakeMt5(trade_mode=mode)
+                app = self.make_bridge(mt5)
+                res = call_mcp_tool(app, "place_demo_order", {"login": self.LOGIN, "server": self.SERVER, "side": "Buy", "request_id": f"r-{mode}"})
+                self.assertIn(res["status"], ("demo_only", "unsupported_mode"))
+                self.assertEqual(mt5.send_calls, [])
+
+    def test_places_order_with_atr_sl_tp_and_checks_before_send(self):
+        mt5 = FakeMt5(stops_level=20)
+        app = self.make_bridge(mt5)
+        res = call_mcp_tool(app, "place_demo_order", {"login": self.LOGIN, "server": self.SERVER, "side": "Buy", "request_id": "req-ok"})
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(len(mt5.check_calls), 1)
+        self.assertEqual(len(mt5.send_calls), 1)
+        req = mt5.send_calls[0]
+        self.assertEqual(req["symbol"], "EURUSDm")
+        self.assertEqual(req["volume"], 0.01)
+        self.assertEqual(req["magic"], bridge["BOT_MAGIC"])
+        self.assertLess(req["sl"], req["price"])
+        self.assertGreater(req["tp"], req["price"])
+
+    def test_duplicate_request_id_is_ignored(self):
+        mt5 = FakeMt5()
+        app = self.make_bridge(mt5)
+        first = call_mcp_tool(app, "place_demo_order", {"login": self.LOGIN, "server": self.SERVER, "side": "Buy", "request_id": "dup-1"})
+        second = call_mcp_tool(app, "place_demo_order", {"login": self.LOGIN, "server": self.SERVER, "side": "Buy", "request_id": "dup-1"})
+        self.assertEqual(first["status"], "ok")
+        self.assertEqual(second["status"], "duplicate_request")
+        self.assertEqual(len(mt5.send_calls), 1)
+
+    def test_blocked_switch_enforced_by_bridge(self):
+        mt5 = FakeMt5()
+        app = self.make_bridge(mt5)
+        set_res = call_mcp_tool(app, "set_demo_orders_blocked", {"login": self.LOGIN, "server": self.SERVER, "blocked": True})
+        self.assertEqual(set_res["status"], "ok")
+        self.assertTrue(set_res["blocked"])
+        order_res = call_mcp_tool(app, "place_demo_order", {"login": self.LOGIN, "server": self.SERVER, "side": "Sell", "request_id": "blk-1"})
+        self.assertEqual(order_res["status"], "orders_blocked")
+        self.assertEqual(mt5.send_calls, [])
+
+    def test_enforces_open_position_and_daily_trade_limits_across_restart(self):
+        open_pos = Row(ticket=501, symbol="EURUSDm", type=0, volume=0.01, price_open=1.1, price_current=1.1002,
+                       sl=1.098, tp=1.104, profit=2.0, swap=0.0, time=1700000000, magic=bridge["BOT_MAGIC"])
+        mt5_open = FakeMt5(positions=[open_pos])
+        app_open = self.make_bridge(mt5_open)
+        res_open = call_mcp_tool(app_open, "place_demo_order", {"login": self.LOGIN, "server": self.SERVER, "side": "Buy", "request_id": "pos-lim"})
+        self.assertEqual(res_open["status"], "position_limit")
+
+        # 3 trades today persisted across a fresh bridge instance (restart simulation).
+        mt5 = FakeMt5()
+        app1 = self.make_bridge(mt5)
+        for i in range(3):
+            r = call_mcp_tool(app1, "place_demo_order", {"login": self.LOGIN, "server": self.SERVER, "side": "Buy", "request_id": f"day-{i}"})
+            self.assertEqual(r["status"], "ok")
+        app2 = self.make_bridge(mt5)
+        r4 = call_mcp_tool(app2, "place_demo_order", {"login": self.LOGIN, "server": self.SERVER, "side": "Buy", "request_id": "day-3"})
+        self.assertEqual(r4["status"], "daily_trade_limit")
+
+    def test_enforces_daily_loss_limit_across_restart(self):
+        mt5_start = FakeMt5(equity=10000.0)
+        app1 = self.make_bridge(mt5_start)
+        call_mcp_tool(app1, "get_demo_trading_state", {"login": self.LOGIN, "server": self.SERVER})
+
+        # Simulate restart with 3.5% equity drawdown.
+        mt5_down = FakeMt5(equity=9650.0)
+        app2 = self.make_bridge(mt5_down)
+        res = call_mcp_tool(app2, "place_demo_order", {"login": self.LOGIN, "server": self.SERVER, "side": "Buy", "request_id": "loss-1"})
+        self.assertEqual(res["status"], "daily_loss_limit")
+        self.assertEqual(mt5_down.send_calls, [])
+
+    def test_enforces_spread_and_risk_at_stop_limits(self):
+        mt5_wide = FakeMt5(bid=1.10000, ask=1.10050)  # 50 points > 30 max
+        app_wide = self.make_bridge(mt5_wide)
+        self.assertEqual(
+            call_mcp_tool(app_wide, "place_demo_order", {"login": self.LOGIN, "server": self.SERVER, "side": "Buy", "request_id": "spr-1"})["status"],
+            "spread_too_wide",
+        )
+
+        # Tiny equity makes 0.01 lot ATR stop exceed 1% equity risk.
+        mt5_risk = FakeMt5(equity=5.0)
+        app_risk = self.make_bridge(mt5_risk)
+        self.assertEqual(
+            call_mcp_tool(app_risk, "place_demo_order", {"login": self.LOGIN, "server": self.SERVER, "side": "Buy", "request_id": "rsk-1"})["status"],
+            "risk_limit_exceeded",
+        )
+
+    def test_order_check_failure_aborts_send_and_handles_retcode(self):
+        mt5_check = FakeMt5(check_retcode=10019)
+        app_check = self.make_bridge(mt5_check)
+        res_check = call_mcp_tool(app_check, "place_demo_order", {"login": self.LOGIN, "server": self.SERVER, "side": "Buy", "request_id": "chk-1"})
+        self.assertEqual(res_check["status"], "order_check_failed")
+        self.assertEqual(res_check["retcode"], 10019)
+        self.assertEqual(mt5_check.send_calls, [])
+
+        mt5_send = FakeMt5(send_retcode=10018, send_comment="closed")
+        app_send = self.make_bridge(mt5_send)
+        res_send = call_mcp_tool(app_send, "place_demo_order", {"login": self.LOGIN, "server": self.SERVER, "side": "Buy", "request_id": "snd-1"})
+        self.assertEqual(res_send["status"], "order_failed")
+        self.assertEqual(res_send["retcode"], 10018)
+
+    def test_close_demo_position_checks_magic_number(self):
+        foreign_pos = Row(ticket=777, symbol="EURUSDm", type=0, volume=0.01, magic=999999)
+        bot_pos = Row(ticket=888, symbol="EURUSDm", type=0, volume=0.01, magic=bridge["BOT_MAGIC"])
+        mt5 = FakeMt5(positions=[foreign_pos, bot_pos])
+        app = self.make_bridge(mt5)
+
+        refused = call_mcp_tool(app, "close_demo_position", {"login": self.LOGIN, "server": self.SERVER, "ticket": 777, "request_id": "cl-1"})
+        self.assertEqual(refused["status"], "unmanaged_position")
+        self.assertEqual(mt5.send_calls, [])
+
+        closed = call_mcp_tool(app, "close_demo_position", {"login": self.LOGIN, "server": self.SERVER, "ticket": 888, "request_id": "cl-2"})
+        self.assertEqual(closed["status"], "ok")
+        self.assertEqual(closed["ticket"], 888)
+        self.assertEqual(len(mt5.send_calls), 1)
+        self.assertEqual(mt5.send_calls[0]["position"], 888)
+
+    def test_earnings_and_decision_log_separate_account_bot_and_open_pnl(self):
+        deals = [
+            # Deposit (excluded)
+            Row(ticket=1, time=100, time_msc=100000, type=2, entry=0, position_id=0, volume=0, profit=5000, commission=0, swap=0, fee=0, magic=0, reason=0, symbol="", price=0),
+            # Bot position (closed by SL, negative loss incl. commission/swap/fee)
+            Row(ticket=2, time=200, time_msc=200000, type=0, entry=0, position_id=10, volume=0.01, profit=0, commission=-0.5, swap=0, fee=0, magic=bridge["BOT_MAGIC"], reason=3, symbol="EURUSDm", price=1.1001),
+            Row(ticket=3, time=300, time_msc=300000, type=1, entry=1, position_id=10, volume=0.01, profit=-10.0, commission=-0.5, swap=-0.25, fee=-0.1, magic=bridge["BOT_MAGIC"], reason=4, symbol="EURUSDm", price=1.0991),
+            # Manual/phone position (closed on phone)
+            Row(ticket=4, time=400, time_msc=400000, type=0, entry=0, position_id=20, volume=0.01, profit=0, commission=0, swap=0, fee=0, magic=0, reason=1, symbol="EURUSDm", price=1.1000),
+            Row(ticket=5, time=500, time_msc=500000, type=1, entry=1, position_id=20, volume=0.01, profit=25.0, commission=-1.0, swap=0, fee=0, magic=0, reason=1, symbol="EURUSDm", price=1.1025),
+        ]
+        open_pos = Row(ticket=99, symbol="EURUSDm", type=0, volume=0.01, price_open=1.1, price_current=1.099,
+                       sl=1.095, tp=1.105, profit=-3.5, swap=-0.5, time=600, magic=bridge["BOT_MAGIC"])
+        mt5 = FakeMt5(deals=deals, positions=[open_pos])
+        app = self.make_bridge(mt5)
+        state = call_mcp_tool(app, "get_demo_trading_state", {"login": self.LOGIN, "server": self.SERVER})
+
+        earnings = state["earnings"]
+        self.assertEqual(earnings["closedBot"], -11.35)
+        self.assertEqual(earnings["closedAccount"], 12.65)
+        self.assertEqual(earnings["openTotal"], -4.0)
+
+        events = [item["event"] for item in state["decisionLog"]]
+        self.assertIn("Closed (phone)", events)
+        self.assertIn("Closed (stop-loss)", events)
+        self.assertIn("Bot opened", events)
+        self.assertIn("Opened", events)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -28,6 +28,36 @@ export type Mt5Candle = { time: number; open: number; high: number; low: number;
 export type Mt5Market = { symbol: string; digits: number; candles: Mt5Candle[]; bidAsk?: { bid: number; ask: number } | null }
 export type Mt5Performance = { currency: string; digits: number; earned: number; highest: number | null; wins: number; closed: number }
 type Mt5Overview = { market: Mt5Market | null; performance: Mt5Performance | null }
+export type DemoPosition = {
+  ticket: number; symbol: string; side: 'Buy' | 'Sell'; volume: number
+  openPrice: number; currentPrice: number; sl: number; tp: number
+  profit: number; swap: number; time: number; magic: number; managed: boolean
+}
+export type DemoDealLogEntry = {
+  ticket: number; positionId: number; time: number; symbol: string
+  event: string; side: 'Buy' | 'Sell'; volume: number; price: number
+  profit: number | null; managed: boolean
+}
+export type DemoEarnings = {
+  closedAccount: number; closedBot: number; openTotal: number; currency: string; digits: number
+}
+export type DemoTradingState = {
+  tradingEnabled: boolean; blocked: boolean; symbol: string; lotSize: number; magic: number
+  positions: DemoPosition[]; botOpenPositions: number; tradesToday: number
+  dailyStartEquity: number; dailyLossPct: number
+  limits: {
+    maxOpenPositions: number; maxTradesPerDay: number; maxDailyLossPct: number
+    maxRiskPerTradePct: number; maxSpreadPoints: number
+  }
+  quote: { symbol: string; digits: number; bid: number; ask: number } | null
+  earnings: DemoEarnings
+  closedCandles: Mt5Candle[]
+  decisionLog: DemoDealLogEntry[]
+  equity?: Mt5Money
+  balance?: Mt5Money
+  mode: 'demo' | 'real'
+}
+export type DemoActionResult = { status: string; message?: string; retcode?: number; order?: number; deal?: number; ticket?: number; blocked?: boolean }
 const unavailable = 'The local bridge could not be reached. Open Pipline in its own browser tab on the MT5 PC, confirm the website origin, and allow local network access if prompted.'
 
 class UnauthorizedError extends Error {
@@ -331,12 +361,84 @@ export function useMt5Connection() {
     return { market, performance }
   }, [])
 
+  const readDemoState = useCallback(async (signal: AbortSignal): Promise<DemoTradingState> => {
+    const active = session.current
+    if (!active) throw new Error('Connect your MT5 account to load demo trading state.')
+    const { login, server, token, protocol } = active
+    let result: unknown
+    try {
+      result = await callTool('get_demo_trading_state', { login, server }, token, AbortSignal.any([signal, active.signal, AbortSignal.timeout(12000)]), protocol)
+    } catch (error) {
+      if (error instanceof UnauthorizedError) {
+        clearToken()
+        stop()
+        setConnection({ state: 'warning', message: error.message })
+      }
+      throw error
+    }
+    if (!verified(result) || result.loginTail !== login.slice(-4) || result.server.toLowerCase() !== server.toLowerCase()) {
+      throw new Error('MT5 could not verify the account for demo trading state.')
+    }
+    const raw = result as Verified & Partial<DemoTradingState>
+    if (!Array.isArray(raw.positions) || !raw.earnings || !Array.isArray(raw.decisionLog) || !Array.isArray(raw.closedCandles)) {
+      throw new Error('Restart the latest MT5 bridge to load live demo trading state.')
+    }
+    return {
+      tradingEnabled: Boolean(raw.tradingEnabled),
+      blocked: Boolean(raw.blocked),
+      symbol: typeof raw.symbol === 'string' ? raw.symbol : 'EURUSDm',
+      lotSize: typeof raw.lotSize === 'number' ? raw.lotSize : 0.01,
+      magic: typeof raw.magic === 'number' ? raw.magic : 0,
+      positions: raw.positions,
+      botOpenPositions: typeof raw.botOpenPositions === 'number' ? raw.botOpenPositions : 0,
+      tradesToday: typeof raw.tradesToday === 'number' ? raw.tradesToday : 0,
+      dailyStartEquity: typeof raw.dailyStartEquity === 'number' ? raw.dailyStartEquity : 0,
+      dailyLossPct: typeof raw.dailyLossPct === 'number' ? raw.dailyLossPct : 0,
+      limits: raw.limits ?? { maxOpenPositions: 1, maxTradesPerDay: 3, maxDailyLossPct: 3, maxRiskPerTradePct: 1, maxSpreadPoints: 30 },
+      quote: raw.quote ?? null,
+      earnings: raw.earnings,
+      closedCandles: raw.closedCandles,
+      decisionLog: raw.decisionLog,
+      equity: raw.equity,
+      balance: raw.balance,
+      mode: raw.mode,
+    }
+  }, [])
+
+  const placeDemoOrder = useCallback(async (side: 'Buy' | 'Sell', requestId: string): Promise<DemoActionResult> => {
+    const active = session.current
+    if (!active) throw new Error('Connect your MT5 account before placing a demo order.')
+    const { login, server, token, protocol } = active
+    const result = await callTool('place_demo_order', { login, server, side, request_id: requestId }, token, AbortSignal.any([active.signal, AbortSignal.timeout(20000)]), protocol)
+    return (result && typeof result === 'object' ? result : { status: 'unknown', message: 'Unexpected order response.' }) as DemoActionResult
+  }, [])
+
+  const closeDemoPosition = useCallback(async (ticket: number, requestId: string): Promise<DemoActionResult> => {
+    const active = session.current
+    if (!active) throw new Error('Connect your MT5 account before closing a demo position.')
+    const { login, server, token, protocol } = active
+    const result = await callTool('close_demo_position', { login, server, ticket, request_id: requestId }, token, AbortSignal.any([active.signal, AbortSignal.timeout(20000)]), protocol)
+    return (result && typeof result === 'object' ? result : { status: 'unknown', message: 'Unexpected close response.' }) as DemoActionResult
+  }, [])
+
+  const setDemoOrdersBlocked = useCallback(async (blocked: boolean): Promise<DemoActionResult> => {
+    const active = session.current
+    if (!active) throw new Error('Connect your MT5 account first.')
+    const { login, server, token, protocol } = active
+    const result = await callTool('set_demo_orders_blocked', { login, server, blocked }, token, AbortSignal.any([active.signal, AbortSignal.timeout(12000)]), protocol)
+    return (result && typeof result === 'object' ? result : { status: 'unknown', message: 'Unexpected response.' }) as DemoActionResult
+  }, [])
+
   return {
     connection,
     paired,
     savedAccount,
     connect,
     readOverview,
+    readDemoState,
+    placeDemoOrder,
+    closeDemoPosition,
+    setDemoOrdersBlocked,
     disconnect: () => { stop(); setConnection({ state: 'idle' }) },
     forgetBrowser: () => {
       stop()
@@ -398,17 +500,17 @@ export function Mt5ConnectedCard({ account, openSetup }: { account: Verified; op
       </div>
       <span className={`rounded-md border px-2.5 py-1 text-xs font-bold ${account.mode === 'real' ? 'border-amber/30 bg-[#33291e] text-amber' : 'border-mint/25 bg-[#1a2d29] text-mint'}`}>{account.mode === 'real' ? 'REAL ACCOUNT' : 'DEMO ACCOUNT'}</span>
     </div>
-    <div className="mt-3 flex flex-wrap items-center justify-between gap-x-3"><p className="text-sm text-muted">Read-only access to market bars and closed-trade totals. No order execution.</p>{openSetup && <button type="button" className={button} onClick={openSetup}>Manage connection</button>}</div>
+    <div className="mt-3 flex flex-wrap items-center justify-between gap-x-3"><p className="text-sm text-muted">{account.mode === 'demo' ? 'Real accounts are blocked from order execution. Demo orders require --allow-demo-trading on the bridge.' : 'Real account connected: order execution is permanently disabled.'}</p>{openSetup && <button type="button" className={button} onClick={openSetup}>Manage connection</button>}</div>
   </section>
 }
 
-export function Mt5Setup({ connection, paired, savedAccount, connect, disconnect, forgetBrowser }: Omit<ReturnType<typeof useMt5Connection>, 'readOverview'>) {
+export function Mt5Setup({ connection, paired, savedAccount, connect, disconnect, forgetBrowser }: Omit<ReturnType<typeof useMt5Connection>, 'readOverview' | 'readDemoState' | 'placeDemoOrder' | 'closeDemoPosition' | 'setDemoOrdersBlocked'>) {
   const [origin, setOrigin] = useState('')
   const [login, setLogin] = useState('')
   const [server, setServer] = useState('')
   const [copyStatus, setCopyStatus] = useState('')
   useEffect(() => { setOrigin(window.location.origin) }, [])
-  const command = `py mt5-bridge.py --origin "${origin}"`
+  const command = `py mt5-bridge.py --origin "${origin}" --allow-demo-trading`
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     void connect({ login: login.trim(), server: server.trim() })
@@ -428,7 +530,7 @@ export function Mt5Setup({ connection, paired, savedAccount, connect, disconnect
       <section className={shell}>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="font-display text-xl font-bold">Connect MetaTrader 5</h2>
-          <span className="rounded-md border border-violet/25 bg-[#29213d] px-2.5 py-1 text-xs font-bold text-violet">READ ONLY</span>
+          <span className="rounded-md border border-violet/25 bg-[#29213d] px-2.5 py-1 text-xs font-bold text-violet">DEMO ONLY</span>
         </div>
         <p className="mt-2 text-sm leading-relaxed text-muted">Use the login and server in your Exness Personal Area. The bridge checks the active MT5 session, not the account number format alone.</p>
         {savedAccount && connection.state !== 'connected' && <div className="mt-5">
@@ -464,7 +566,7 @@ export function Mt5Setup({ connection, paired, savedAccount, connect, disconnect
       <section className={shell}>
         <h2 className="font-display text-xl font-bold">Set up the Windows bridge</h2>
         <ol className="mt-4 list-decimal space-y-3 pl-5 text-sm leading-relaxed text-muted">
-          <li>Open the MT5 desktop app on this Windows PC and sign in to the Exness account you want to verify. You can use your investor password in MT5 for read-only access.</li>
+          <li>Open the MT5 desktop app on this Windows PC and sign in to the Exness account you want to verify. Orders are strictly restricted to MT5 DEMO accounts (omit <code className="font-mono text-ink">--allow-demo-trading</code> for read-only mode).</li>
           <li><a className="inline-flex min-h-11 items-center font-semibold text-violet hover:underline" href="/mt5-bridge.py" download>Download the Pipline MT5 bridge</a> and run the following in PowerShell from the download folder with 64-bit Python installed:
             <pre className="mt-2 overflow-x-auto rounded-lg border border-line bg-canvas p-3 text-sm text-ink"><code>{'py -m pip install MetaTrader5 "mcp>=1.12,<2"\n'}{command}</code></pre>
             <button type="button" className={`${button} mt-2`} onClick={async () => { try { await navigator.clipboard.writeText(command); setCopyStatus('Launch command copied.') } catch { setCopyStatus('Select and copy the command above.') } }}>Copy launch command</button>
