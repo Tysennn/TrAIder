@@ -18,12 +18,15 @@ from pathlib import Path
 from threading import Lock
 from typing import Any, Callable
 from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
 
 
 HOST = "127.0.0.1"
 PORT = 8765
 MCP_PATH = "/mcp"
 PAIR_PATH = "/pair"
+BRIDGE_VERSION = "2.1.0"
+MAX_UPDATE_BODY_BYTES = 512 * 1024
 MAX_PAIR_BODY_BYTES = 256
 PAIR_TIMEOUT_SECONDS = 60.0
 PAIR_RATE_LIMIT_SECONDS = 5.0
@@ -162,6 +165,106 @@ def _atomic_write_json(path: Path, data: Any) -> None:
 
 def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def normalized_sha256(data: bytes) -> str:
+    """SHA-256 hash normalizing CRLF to LF so Windows/Unix checkouts match."""
+    return hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
+
+
+def bridge_file_hash(script_path: Path | None = None) -> str:
+    target = script_path if script_path is not None else Path(__file__).resolve()
+    try:
+        return normalized_sha256(target.read_bytes())
+    except OSError:
+        return ""
+
+
+def _default_fetch_bridge(url: str) -> bytes:
+    parsed = urlsplit(url)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.path != "/mt5-bridge.py":
+        raise ValueError("Refused invalid update URL.")
+    req = Request(url, headers={"Cache-Control": "no-cache", "User-Agent": f"TrAIder-MT5-Bridge/{BRIDGE_VERSION}"})
+    with urlopen(req, timeout=20) as resp:
+        data = resp.read(MAX_UPDATE_BODY_BYTES + 1)
+        if len(data) > MAX_UPDATE_BODY_BYTES:
+            raise ValueError("Downloaded bridge file exceeds size limit.")
+        return data
+
+
+def perform_self_update(
+    origin: str,
+    script_path: Path | None = None,
+    *,
+    fetch_fn: Callable[[str], bytes] | None = None,
+) -> dict[str, Any]:
+    target = script_path if script_path is not None else Path(__file__).resolve()
+    clean_origin = origin.rstrip("/")
+    parsed = urlsplit(clean_origin)
+    if parsed.scheme != "https" or not parsed.hostname or clean_origin != f"https://{parsed.netloc}":
+        return {"status": "error", "message": "Self-update requires an exact HTTPS origin."}
+
+    update_url = f"{clean_origin}/mt5-bridge.py"
+    fetcher = fetch_fn if fetch_fn is not None else _default_fetch_bridge
+    try:
+        new_bytes = fetcher(update_url)
+    except Exception as exc:
+        return {"status": "error", "message": f"Failed to download update: {exc}"}
+
+    if not isinstance(new_bytes, (bytes, bytearray)) or len(new_bytes) == 0:
+        return {"status": "error", "message": "Downloaded bridge file is empty."}
+    if len(new_bytes) > MAX_UPDATE_BODY_BYTES:
+        return {"status": "error", "message": "Downloaded bridge file exceeds size limit."}
+
+    try:
+        source_text = new_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return {"status": "error", "message": "Downloaded bridge file is not valid UTF-8."}
+
+    if "def create_bridge(" not in source_text or "BRIDGE_VERSION" not in source_text:
+        return {"status": "error", "message": "Downloaded file failed bridge sanity checks."}
+
+    try:
+        compile(source_text, str(target), "exec")
+    except SyntaxError as exc:
+        return {"status": "error", "message": f"Downloaded bridge file has a syntax error: {exc}"}
+
+    old_hash = bridge_file_hash(target)
+    new_hash = normalized_sha256(bytes(new_bytes))
+    if old_hash and secrets.compare_digest(old_hash, new_hash):
+        return {
+            "status": "up_to_date",
+            "version": BRIDGE_VERSION,
+            "hash": new_hash,
+            "message": "mt5-bridge.py is already up to date.",
+        }
+
+    backup_path = target.with_suffix(target.suffix + ".bak")
+    try:
+        if target.exists():
+            backup_path.write_bytes(target.read_bytes())
+        fd, tmp_name = tempfile.mkstemp(prefix="mt5-bridge-", suffix=".tmp", dir=str(target.parent))
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(new_bytes)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, target)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+    except OSError as exc:
+        return {"status": "error", "message": f"Failed to write updated bridge file: {exc}"}
+
+    return {
+        "status": "updated",
+        "oldHash": old_hash,
+        "hash": new_hash,
+        "message": "mt5-bridge.py updated. Restarting bridge…",
+    }
 
 
 def load_paired(store_path: Path) -> list[dict[str, Any]]:
@@ -1649,6 +1752,8 @@ def create_bridge(
     news_provider: Callable[[float], dict[str, Any]] | None = None,
     news_path: Path | None = None,
     prompt_fn: Callable[[str, str], str] | None = None,
+    update_fn: Callable[[str], dict[str, Any]] | None = None,
+    restart_fn: Callable[[], None] | None = None,
     pair_timeout: float = PAIR_TIMEOUT_SECONDS,
     rate_limit_seconds: float = PAIR_RATE_LIMIT_SECONDS,
     now_fn: Callable[[], float] = time.time,
@@ -1689,6 +1794,35 @@ def create_bridge(
         news_provider=news_provider,
         news_path=news_path,
     )
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False))
+    def get_bridge_info() -> dict[str, Any]:
+        """Return the running bridge version and normalized SHA-256 hash."""
+        return {
+            "version": BRIDGE_VERSION,
+            "hash": bridge_file_hash(),
+            "scriptName": Path(__file__).name,
+            "autoUpdate": True,
+        }
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True))
+    def update_bridge() -> dict[str, Any]:
+        """Download the latest mt5-bridge.py from the configured HTTPS origin and restart."""
+        updater = update_fn if update_fn is not None else (lambda orig: perform_self_update(orig))
+        result = updater(origin)
+        if result.get("status") == "updated":
+            bot.stop("Bot stopped for bridge update and restart.")
+
+            def _do_restart() -> None:
+                time.sleep(0.5)
+                if restart_fn is not None:
+                    restart_fn()
+                else:
+                    script = str(Path(__file__).resolve())
+                    os.execv(sys.executable, [sys.executable, script, *sys.argv[1:]])
+
+            threading.Thread(target=_do_restart, name="mt5-bridge-restart", daemon=True).start()
+        return result
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False))
     def verify_mt5_account(login: str, server: str) -> dict[str, Any]:
@@ -1799,7 +1933,7 @@ def create_bridge(
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False))
     def stop_demo_bot(login: str, server: str) -> dict[str, Any]:
-        """Stop the in-bridge EMA 9/21 M15 demo trading bot."""
+        """Stop the in-bridge H4 trend-breakout demo trading bot."""
         clean_login = login.strip()
         clean_server = server.strip()
         with terminal_lock:

@@ -892,5 +892,63 @@ class DemoBotTests(unittest.TestCase):
         self.assertIn("Algo Trading", bot_off.snapshot()["activityLog"][0]["reason"])
 
 
+class BridgeUpdateTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.target = Path(self.tmp.name) / "mt5-bridge.py"
+        self.original = b'BRIDGE_VERSION = "2.0.0"\ndef create_bridge():\n    return None\n'
+        self.target.write_bytes(self.original)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_crlf_and_lf_hashes_match_and_skip_update(self):
+        crlf = self.original.replace(b"\n", b"\r\n")
+        res = bridge["perform_self_update"](ORIGIN, self.target, fetch_fn=lambda _url: crlf)
+        self.assertEqual(res["status"], "up_to_date")
+        self.assertEqual(self.target.read_bytes(), self.original)
+
+    def test_updates_atomically_and_saves_backup(self):
+        newer = b'BRIDGE_VERSION = "2.1.0"\ndef create_bridge():\n    return "new"\n'
+        res = bridge["perform_self_update"](ORIGIN, self.target, fetch_fn=lambda _url: newer)
+        self.assertEqual(res["status"], "updated")
+        self.assertEqual(self.target.read_bytes(), newer)
+        self.assertEqual(self.target.with_suffix(".py.bak").read_bytes(), self.original)
+
+    def test_rejects_bad_syntax_and_insecure_origin(self):
+        bad_syntax = b'BRIDGE_VERSION = "2.1.0"\ndef create_bridge(\n'
+        res_bad = bridge["perform_self_update"](ORIGIN, self.target, fetch_fn=lambda _url: bad_syntax)
+        self.assertEqual(res_bad["status"], "error")
+        self.assertEqual(self.target.read_bytes(), self.original)
+
+        res_http = bridge["perform_self_update"]("http://evil.example", self.target, fetch_fn=lambda _url: self.original)
+        self.assertEqual(res_http["status"], "error")
+
+    def test_get_bridge_info_and_update_tool_stop_bot_and_restart(self):
+        restarted = threading.Event()
+        mt5 = FakeMt5()
+        store = Path(self.tmp.name) / "paired.json"
+        demo_state = Path(self.tmp.name) / "demo-state.json"
+        app = bridge["create_bridge"](
+            mt5,
+            ORIGIN,
+            allow_demo_trading=True,
+            store_path=store,
+            demo_state_path=demo_state,
+            update_fn=lambda _orig: {"status": "updated", "hash": "abc123", "message": "Updated."},
+            restart_fn=restarted.set,
+        )
+        info = call_mcp_tool(app, "get_bridge_info", {})
+        self.assertEqual(info["version"], bridge["BRIDGE_VERSION"])
+        self.assertTrue(info["autoUpdate"])
+        self.assertEqual(len(info["hash"]), 64)
+
+        app._bot._running = True
+        res = call_mcp_tool(app, "update_bridge", {})
+        self.assertEqual(res["status"], "updated")
+        self.assertFalse(app._bot.snapshot()["running"])
+        self.assertTrue(restarted.wait(timeout=2.0))
+
+
 if __name__ == "__main__":
     unittest.main()

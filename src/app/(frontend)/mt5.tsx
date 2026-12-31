@@ -80,6 +80,22 @@ export type DemoTradingState = {
   mode: 'demo' | 'real'
 }
 export type DemoActionResult = { status: string; message?: string; retcode?: number; order?: number; deal?: number; ticket?: number; blocked?: boolean; running?: boolean; haltedByDrawdown?: boolean }
+export type BridgeUpdateStatus = {
+  state: 'unknown' | 'checking' | 'up_to_date' | 'outdated' | 'legacy' | 'updating' | 'error'
+  runningVersion?: string
+  runningHash?: string
+  latestHash?: string
+  message?: string
+}
+
+async function fetchLatestBridgeHash(): Promise<string> {
+  const response = await fetch('/mt5-bridge.py', { cache: 'no-store' })
+  if (!response.ok) throw new Error('Could not check latest mt5-bridge.py on this website.')
+  const text = (await response.text()).replace(/\r\n/g, '\n')
+  const encoded = new TextEncoder().encode(text)
+  const digest = await crypto.subtle.digest('SHA-256', encoded)
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('')
+}
 const unavailable = 'The local bridge could not be reached. Open Pipline in its own browser tab on the MT5 PC, confirm the website origin, and allow local network access if prompted.'
 
 class UnauthorizedError extends Error {
@@ -233,6 +249,7 @@ export function useMt5Connection() {
   const [connection, setConnection] = useState<Connection>({ state: 'idle' })
   const [paired, setPaired] = useState(false)
   const [savedAccount, setSavedAccount] = useState<SavedAccount | null>(null)
+  const [bridgeStatus, setBridgeStatus] = useState<BridgeUpdateStatus>({ state: 'unknown' })
   const tokenRef = useRef<string | null>(null)
   const controller = useRef<AbortController | null>(null)
   const session = useRef<(Credentials & { token: string; protocol: string; signal: AbortSignal }) | null>(null)
@@ -480,10 +497,74 @@ export function useMt5Connection() {
     return (result && typeof result === 'object' ? result : { status: 'unknown', message: 'Unexpected reset response.' }) as DemoActionResult
   }, [])
 
+  const checkBridgeUpdate = useCallback(async () => {
+    const active = session.current
+    if (!active) return
+    setBridgeStatus({ state: 'checking' })
+    let latestHash = ''
+    try {
+      latestHash = await fetchLatestBridgeHash()
+    } catch (error) {
+      setBridgeStatus({ state: 'error', message: error instanceof Error ? error.message : 'Unable to fetch latest bridge hash.' })
+      return
+    }
+    try {
+      const info = await callTool('get_bridge_info', {}, active.token, AbortSignal.any([active.signal, AbortSignal.timeout(8000)]), active.protocol) as {
+        version?: string; hash?: string; autoUpdate?: boolean
+      } | null
+      const runningHash = typeof info?.hash === 'string' ? info.hash : ''
+      const runningVersion = typeof info?.version === 'string' ? info.version : undefined
+      if (!runningHash || !info?.autoUpdate) {
+        setBridgeStatus({ state: 'legacy', latestHash, message: 'Running an older bridge that does not support auto-update yet. Download the latest file once to enable one-click updates.' })
+        return
+      }
+      if (runningHash.toLowerCase() === latestHash.toLowerCase()) {
+        setBridgeStatus({ state: 'up_to_date', runningVersion, runningHash, latestHash, message: 'Bridge is up to date.' })
+      } else {
+        setBridgeStatus({ state: 'outdated', runningVersion, runningHash, latestHash, message: 'A newer mt5-bridge.py is available.' })
+      }
+    } catch {
+      setBridgeStatus({ state: 'legacy', latestHash, message: 'Running an older bridge that does not support auto-update yet. Download the latest file once to enable one-click updates.' })
+    }
+  }, [])
+
+  const updateBridge = useCallback(async () => {
+    const active = session.current
+    if (!active) return
+    setBridgeStatus((prev) => ({ ...prev, state: 'updating', message: 'Downloading latest mt5-bridge.py and restarting bridge…' }))
+    try {
+      const res = await callTool('update_bridge', {}, active.token, AbortSignal.any([active.signal, AbortSignal.timeout(30000)]), active.protocol) as {
+        status?: string; message?: string; hash?: string
+      } | null
+      if (res?.status === 'up_to_date') {
+        setBridgeStatus((prev) => ({ ...prev, state: 'up_to_date', runningHash: res.hash ?? prev.runningHash, message: res.message ?? 'Bridge is already up to date.' }))
+        return
+      }
+      if (res?.status === 'updated') {
+        stop()
+        setConnection({ state: 'warning', message: 'Bridge updated and restarting. Wait a few seconds, then click Verify and connect (or Reconnect).' })
+        setBridgeStatus({ state: 'up_to_date', latestHash: res.hash, runningHash: res.hash, message: 'Updated successfully. Reconnect once the bridge restarts.' })
+        return
+      }
+      setBridgeStatus((prev) => ({ ...prev, state: 'error', message: res?.message || 'Bridge update failed.' }))
+    } catch (error) {
+      setBridgeStatus((prev) => ({ ...prev, state: 'error', message: error instanceof Error ? error.message : 'Bridge update failed.' }))
+    }
+  }, [])
+
+  useEffect(() => {
+    if (connection.state === 'connected') {
+      void checkBridgeUpdate()
+    } else if (connection.state === 'idle') {
+      setBridgeStatus({ state: 'unknown' })
+    }
+  }, [connection.state, checkBridgeUpdate])
+
   return {
     connection,
     paired,
     savedAccount,
+    bridgeStatus,
     connect,
     readOverview,
     readDemoState,
@@ -493,6 +574,8 @@ export function useMt5Connection() {
     startDemoBot,
     stopDemoBot,
     resetDrawdownHalt,
+    checkBridgeUpdate,
+    updateBridge,
     disconnect: () => { stop(); setConnection({ state: 'idle' }) },
     forgetBrowser: () => {
       stop()
@@ -558,7 +641,7 @@ export function Mt5ConnectedCard({ account, openSetup }: { account: Verified; op
   </section>
 }
 
-export function Mt5Setup({ connection, paired, savedAccount, connect, disconnect, forgetBrowser }: Omit<ReturnType<typeof useMt5Connection>, 'readOverview' | 'readDemoState' | 'placeDemoOrder' | 'closeDemoPosition' | 'setDemoOrdersBlocked' | 'startDemoBot' | 'stopDemoBot' | 'resetDrawdownHalt'>) {
+export function Mt5Setup({ connection, paired, savedAccount, bridgeStatus, connect, disconnect, forgetBrowser, checkBridgeUpdate, updateBridge }: Omit<ReturnType<typeof useMt5Connection>, 'readOverview' | 'readDemoState' | 'placeDemoOrder' | 'closeDemoPosition' | 'setDemoOrdersBlocked' | 'startDemoBot' | 'stopDemoBot' | 'resetDrawdownHalt'>) {
   const [origin, setOrigin] = useState('')
   const [login, setLogin] = useState('')
   const [server, setServer] = useState('')
@@ -580,6 +663,29 @@ export function Mt5Setup({ connection, paired, savedAccount, connect, disconnect
 
   return <>
     {connection.account && <Mt5ConnectedCard account={connection.account}/>}
+    {connection.state === 'connected' && <section className={`${shell} mb-4`} aria-label="Bridge version status">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="text-sm font-semibold text-ink">Bridge software</h2>
+            {bridgeStatus.state === 'up_to_date' && <span className="rounded-md border border-mint/25 bg-[#1a2d29] px-2 py-0.5 text-xs font-bold text-mint">UP TO DATE</span>}
+            {(bridgeStatus.state === 'outdated' || bridgeStatus.state === 'legacy') && <span className="rounded-md border border-amber/30 bg-[#32281f] px-2 py-0.5 text-xs font-bold text-amber">UPDATE AVAILABLE</span>}
+            {bridgeStatus.state === 'checking' && <span className="rounded-md border border-line bg-[#232033] px-2 py-0.5 text-xs font-semibold text-muted">Checking…</span>}
+            {bridgeStatus.state === 'updating' && <span className="rounded-md border border-violet/30 bg-[#29213d] px-2 py-0.5 text-xs font-semibold text-violet">Updating…</span>}
+            {bridgeStatus.state === 'error' && <span className="rounded-md border border-rose/30 bg-[#33222d] px-2 py-0.5 text-xs font-bold text-rose">ERROR</span>}
+          </div>
+          <p className="mt-1 text-sm text-muted">
+            {bridgeStatus.message || 'Check whether your running mt5-bridge.py matches the latest version.'}
+            {bridgeStatus.runningVersion && <span className="ml-2 font-mono text-xs text-muted">v{bridgeStatus.runningVersion}{bridgeStatus.runningHash ? ` · ${bridgeStatus.runningHash.slice(0, 8)}` : ''}</span>}
+          </p>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          {bridgeStatus.state === 'outdated' && <button type="button" onClick={() => void updateBridge()} className="min-h-11 rounded-lg bg-[#bc9aff] px-4 text-sm font-bold text-[#201137] hover:bg-[#ceb5ff]">Update bridge automatically</button>}
+          {bridgeStatus.state === 'legacy' && <a href="/mt5-bridge.py" download className="inline-flex min-h-11 items-center rounded-lg bg-[#bc9aff] px-4 text-sm font-bold text-[#201137] hover:bg-[#ceb5ff]">Download latest mt5-bridge.py</a>}
+          <button type="button" className={button} disabled={bridgeStatus.state === 'checking' || bridgeStatus.state === 'updating'} onClick={() => void checkBridgeUpdate()}>Check for update</button>
+        </div>
+      </div>
+    </section>}
     <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(0,1.05fr)]">
       <section className={shell}>
         <div className="flex flex-wrap items-center justify-between gap-2">
