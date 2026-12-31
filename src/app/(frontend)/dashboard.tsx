@@ -258,10 +258,9 @@ function DecisionSource({ source, onChange, className = '' }: { source: Source; 
   </select>
 }
 
-function ProfileMenu({ displayName, account, onExitPreview, theme, setTheme, source, onSourceChange }: {
+function ProfileMenu({ displayName, account, theme, setTheme, source, onSourceChange }: {
   displayName?: string
   account: ReturnType<typeof useMt5Connection>['connection']['account']
-  onExitPreview?: () => void
   theme: Theme
   setTheme: (theme: Theme) => void
   source: Source
@@ -272,8 +271,8 @@ function ProfileMenu({ displayName, account, onExitPreview, theme, setTheme, sou
   const wrapper = useRef<HTMLDivElement>(null)
   const trigger = useRef<HTMLButtonElement>(null)
   const dialog = useRef<HTMLDialogElement>(null)
-  const profileName = onExitPreview ? 'Preview mode' : displayName || 'Trading account'
-  const initials = !onExitPreview && displayName ? displayName.trim().split(/\s+/).slice(0, 2).map((word) => Array.from(word)[0]).join('').toUpperCase() : ''
+  const profileName = displayName || 'Trading account'
+  const initials = displayName ? displayName.trim().split(/\s+/).slice(0, 2).map((word) => Array.from(word)[0]).join('').toUpperCase() : ''
 
   useEffect(() => {
     if (!open) return
@@ -302,8 +301,7 @@ function ProfileMenu({ displayName, account, onExitPreview, theme, setTheme, sou
           dialog.current?.showModal()
         }}><Icon name={icon} size={17}/>{label}</button></li>)}
         <li className="mt-1 border-t border-(--workspace-line) pt-1">
-          {onExitPreview ? <button type="button" onClick={onExitPreview} className={`${row} text-(--workspace-danger)`}><Icon name="logout" size={17}/>Sign-out</button>
-            : <form action={signOut}><button type="submit" className={`${row} text-(--workspace-danger)`}><Icon name="logout" size={17}/>Sign-out</button></form>}
+          <form action={signOut}><button type="submit" className={`${row} text-(--workspace-danger)`}><Icon name="logout" size={17}/>Sign-out</button></form>
         </li>
       </ul>
     </div>
@@ -335,7 +333,7 @@ function ProfileMenu({ displayName, account, onExitPreview, theme, setTheme, sou
   </div>
 }
 
-export default function HomePage({ onExitPreview, displayName }: { onExitPreview?: () => void; displayName?: string }) {
+export default function HomePage({ displayName }: { displayName?: string }) {
   const [selectedView, setView] = useState<View>('Trade')
   const [theme, setTheme] = useWorkspaceTheme()
   const [pair, setPair] = useState<Pair>('EUR/USD')
@@ -417,11 +415,11 @@ export default function HomePage({ onExitPreview, displayName }: { onExitPreview
         </div>
         <div className="ml-auto flex max-w-full items-center gap-3">
           <div className="min-w-0 max-w-60 text-right text-sm leading-5 wrap-anywhere">
-            <p className="font-bold">{onExitPreview ? 'Preview mode' : displayName || 'Trading account'}</p>
+            <p className="font-bold">{displayName || 'Trading account'}</p>
             <p className="text-(--workspace-muted)">{account?.company ?? 'No broker connected'}</p>
             <p className="text-(--workspace-muted)">MetaTrader 5</p>
           </div>
-          <ProfileMenu displayName={displayName} account={account} onExitPreview={onExitPreview} theme={theme} setTheme={setTheme} source={source} onSourceChange={chooseSource}/>
+          <ProfileMenu displayName={displayName} account={account} theme={theme} setTheme={setTheme} source={source} onSourceChange={chooseSource}/>
         </div>
       </header>
       <div className="grid min-w-0 gap-5 lg:grid-cols-[145px_minmax(0,1fr)] lg:gap-5">

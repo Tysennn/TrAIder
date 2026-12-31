@@ -1,7 +1,9 @@
 import path from 'path'
-import { buildFigmaConfig } from '@payloadcms/figma'
+import { sqliteAdapter } from '@payloadcms/db-sqlite'
 import { mcpPlugin } from '@payloadcms/plugin-mcp'
+import { lexicalEditor } from '@payloadcms/richtext-lexical'
 import { en as adminLanguage } from '@payloadcms/translations/languages/en'
+import { buildConfig } from 'payload'
 import { fileURLToPath } from 'url'
 import { Admins } from './collections/Admins'
 import { Media } from './collections/Media'
@@ -13,7 +15,14 @@ import { forexTools } from './lib/forex-server'
 const filename = fileURLToPath(import.meta.url)
 const dirname = path.dirname(filename)
 
-export default buildFigmaConfig({
+export default buildConfig({
+  secret: process.env.PAYLOAD_SECRET || '',
+  db: sqliteAdapter({
+    client: {
+      url: process.env.DATABASE_URI || 'file:./payload.db',
+    },
+  }),
+  editor: lexicalEditor(),
   admin: {
     user: Admins.slug,
     constrainWidth: true,
@@ -46,9 +55,4 @@ export default buildFigmaConfig({
     tools: forexTools,
     mcp: { maxRequestBodySize: 32768 },
   })],
-  figma: {
-    imageTransforms: {
-      collections: { [Media.slug]: { variants: [] } },
-    },
-  },
 })

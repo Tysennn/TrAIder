@@ -46,12 +46,11 @@ function Label({ title, children }: { title: string; children: ReactNode }) {
   return <label className="block text-sm font-semibold text-(--workspace-ink)">{title}{children}</label>
 }
 
-export default function AuthScreen({ initialEmail = '', needsProfile = false, onPreviewLogin }: { initialEmail?: string; needsProfile?: boolean; onPreviewLogin?: () => void }) {
+export default function AuthScreen({ initialEmail = '', needsProfile = false }: { initialEmail?: string; needsProfile?: boolean }) {
   const [theme, setTheme] = useWorkspaceTheme()
   const [stage, setStage] = useState<Stage>(needsProfile ? 'profile' : 'login')
   const [registerFlow, setRegisterFlow] = useState(needsProfile)
   const [outgoingPanel, setOutgoingPanel] = useState<{ onRight: boolean; content: ReactNode } | null>(null)
-  const [usePassword, setUsePassword] = useState(false)
   const [email, setEmail] = useState(initialEmail)
   const [intent, setIntent] = useState<'email' | 'recovery'>('email')
   const [names, setNames] = useState({ givenName: '', surname: '', middleName: '' })
@@ -132,7 +131,6 @@ export default function AuthScreen({ initialEmail = '', needsProfile = false, on
 
   const title: Record<Stage, string> = { login: 'Welcome to TrAIder.', register: 'Create an account', email: 'Continue with email', recovery: 'Reset your password', pin: 'Check your email', profile: 'Create an account', password: 'Choose a password' }
   const description: Record<Stage, string> = { login: 'Log in to your forex workspace.', register: 'Verify your email to get started.', email: 'Use an email PIN to sign in. If you’re new, we’ll guide you through creating an account.', recovery: 'Enter your account email to request a recovery PIN.', pin: `Enter the PIN sent to ${email}.`, profile: 'Email verified. Tell us what to call you.', password: 'Use at least 10 characters and enter the same password twice.' }
-  const previewLogin = stage === 'login' && onPreviewLogin && !usePassword
   const emailInput = <Label title="Email address"><input className={input} name="email" type="email" autoComplete="email" placeholder="you@example.com" value={email} onChange={(event) => setEmail(event.target.value)} required maxLength={254}/></Label>
 
   const panelContent = <>
@@ -157,11 +155,7 @@ export default function AuthScreen({ initialEmail = '', needsProfile = false, on
           <h1 tabIndex={-1} className="font-display text-[38px] leading-[1.03] font-bold tracking-[-.055em] sm:text-[46px]">{title[stage]}</h1>
           <p className="mt-2 text-[15px] leading-relaxed text-(--workspace-muted) wrap-break-word">{description[stage]}</p>
         </div>
-        {previewLogin ? <div className="space-y-3 text-center">
-          <p className="rounded-xl border border-(--workspace-line) bg-(--workspace-surface) p-3 text-sm text-(--workspace-muted)">Temporary preview access. No account or email PIN is needed.</p>
-          <button type="button" className={primary} onClick={onPreviewLogin}>Log in <span aria-hidden="true">→</span></button>
-          <button type="button" className={link} onClick={() => setUsePassword(true)}>Sign in with a password instead</button>
-        </div> : <form onSubmit={submit} className="space-y-4" aria-busy={busy} key={stage}>
+        <form onSubmit={submit} className="space-y-4" aria-busy={busy} key={stage}>
           {(['login', 'register', 'email', 'recovery'] as Stage[]).includes(stage) && emailInput}
           {(stage === 'login' || stage === 'password') && <Label title="Password"><input className={input} name="password" type="password" required minLength={stage === 'password' ? 10 : undefined} maxLength={stage === 'password' ? 72 : 128} autoComplete={stage === 'login' ? 'current-password' : 'new-password'} placeholder={stage === 'login' ? 'Enter your password' : 'Create a password'}/></Label>}
           {stage === 'login' && <div className="-mt-2 flex justify-end"><button type="button" disabled={busy} className={link} onClick={() => go('recovery')}>Forgot password?</button></div>}
@@ -171,7 +165,7 @@ export default function AuthScreen({ initialEmail = '', needsProfile = false, on
           {error && <p role="alert" className="rounded-xl border border-(--workspace-danger-line) bg-(--workspace-danger-bg) p-3 text-sm leading-relaxed text-(--workspace-danger)">{error}</p>}
           {notice && <p role="status" className="text-sm text-(--workspace-muted)">{notice}</p>}
           <button type="submit" disabled={busy} className={primary}>{busy ? 'Please wait…' : stage === 'login' ? 'Log in' : stage === 'pin' ? 'Verify PIN' : stage === 'profile' ? 'Continue' : stage === 'password' ? 'Save password' : 'Send email PIN'} <span aria-hidden="true">→</span></button>
-        </form>}
+        </form>
         {stage === 'pin' && <div className="mt-2 flex flex-wrap items-center gap-x-3"><button type="button" className={`${link} disabled:text-(--workspace-muted)`} disabled={busy || cooldown > 0} onClick={resend}>{cooldown ? `Resend in ${cooldown}s` : 'Resend PIN'}</button><button className={link} disabled={busy} type="button" onClick={() => go(registerFlow ? 'register' : intent === 'recovery' ? 'recovery' : 'email')}>Change email</button></div>}
         {stage === 'login' && <div className="mt-6 border-t border-(--workspace-line) pt-4">
           <button type="button" className={`${link} w-full justify-center rounded-xl border border-(--workspace-line) hover:bg-(--workspace-hover) ${offerPin ? 'bg-(--workspace-hover)' : ''}`} disabled={busy} onClick={() => go('email')}>Continue with an email PIN</button>
