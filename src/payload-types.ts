@@ -161,6 +161,9 @@ export interface Config {
     folders: Folder;
     tags: Tag;
     'forex-signals': ForexSignal;
+    'market-stats': MarketStat;
+    'market-patterns': MarketPattern;
+    'trading-strategies': TradingStrategy;
     'payload-kv': PayloadKv;
     'payload-locked-documents': PayloadLockedDocument;
     'payload-preferences': PayloadPreference;
@@ -174,6 +177,9 @@ export interface Config {
     folders: FoldersSelect<false> | FoldersSelect<true>;
     tags: TagsSelect<false> | TagsSelect<true>;
     'forex-signals': ForexSignalsSelect<false> | ForexSignalsSelect<true>;
+    'market-stats': MarketStatsSelect<false> | MarketStatsSelect<true>;
+    'market-patterns': MarketPatternsSelect<false> | MarketPatternsSelect<true>;
+    'trading-strategies': TradingStrategiesSelect<false> | TradingStrategiesSelect<true>;
     'payload-kv': PayloadKvSelect<false> | PayloadKvSelect<true>;
     'payload-locked-documents': PayloadLockedDocumentsSelect<false> | PayloadLockedDocumentsSelect<true>;
     'payload-preferences': PayloadPreferencesSelect<false> | PayloadPreferencesSelect<true>;
@@ -377,6 +383,99 @@ export interface ForexSignal {
 }
 /**
  * This interface was referenced by `Config`'s JSON-Schema
+ * via the `definition` "market-stats".
+ */
+export interface MarketStat {
+  id: number;
+  title: string;
+  pair: 'ALL' | 'EUR/USD' | 'GBP/USD' | 'USD/JPY' | 'AUD/USD';
+  category: 'Volatility' | 'Correlation' | 'Seasonality' | 'Win Rate' | 'Risk/Reward' | 'Spread/Liquidity' | 'Custom';
+  timeframe: 'ALL' | '15M' | '1H' | '4H' | '1D' | '1W';
+  metricValue: string;
+  summary: string;
+  dataPoints?:
+    | {
+        [k: string]: unknown;
+      }
+    | unknown[]
+    | string
+    | number
+    | boolean
+    | null;
+  source?: string | null;
+  active?: boolean | null;
+  createdBy?: {
+    relationTo: 'admins';
+    value: number | Admin;
+  } | null;
+  updatedBy?: {
+    relationTo: 'admins';
+    value: number | Admin;
+  } | null;
+  updatedAt: string;
+  createdAt: string;
+}
+/**
+ * This interface was referenced by `Config`'s JSON-Schema
+ * via the `definition` "market-patterns".
+ */
+export interface MarketPattern {
+  id: number;
+  name: string;
+  patternType:
+    | 'Candlestick'
+    | 'Chart Pattern'
+    | 'Price Action'
+    | 'Indicator Setup'
+    | 'Market Structure'
+    | 'Session Setup'
+    | 'Custom';
+  bias: 'Bullish' | 'Bearish' | 'Neutral' | 'Reversal' | 'Continuation';
+  pairs: string;
+  timeframe: 'ALL' | '15M' | '1H' | '4H' | '1D' | '1W';
+  howToRead: string;
+  entryRules?: string | null;
+  invalidationRules?: string | null;
+  confidenceWeight: number;
+  active?: boolean | null;
+  createdBy?: {
+    relationTo: 'admins';
+    value: number | Admin;
+  } | null;
+  updatedBy?: {
+    relationTo: 'admins';
+    value: number | Admin;
+  } | null;
+  updatedAt: string;
+  createdAt: string;
+}
+/**
+ * This interface was referenced by `Config`'s JSON-Schema
+ * via the `definition` "trading-strategies".
+ */
+export interface TradingStrategy {
+  id: number;
+  name: string;
+  pair: 'ALL' | 'EUR/USD' | 'GBP/USD' | 'USD/JPY' | 'AUD/USD';
+  timeframe: 'ALL' | '15M' | '1H' | '4H' | '1D' | '1W';
+  direction: 'Both' | 'Buy' | 'Sell';
+  status: 'Draft' | 'Active' | 'Paused';
+  rules: string;
+  riskRules?: string | null;
+  conversationNote?: string | null;
+  createdBy?: {
+    relationTo: 'admins';
+    value: number | Admin;
+  } | null;
+  updatedBy?: {
+    relationTo: 'admins';
+    value: number | Admin;
+  } | null;
+  updatedAt: string;
+  createdAt: string;
+}
+/**
+ * This interface was referenced by `Config`'s JSON-Schema
  * via the `definition` "payload-kv".
  */
 export interface PayloadKv {
@@ -418,6 +517,18 @@ export interface PayloadLockedDocument {
     | ({
         relationTo: 'forex-signals';
         value: number | ForexSignal;
+      } | null)
+    | ({
+        relationTo: 'market-stats';
+        value: number | MarketStat;
+      } | null)
+    | ({
+        relationTo: 'market-patterns';
+        value: number | MarketPattern;
+      } | null)
+    | ({
+        relationTo: 'trading-strategies';
+        value: number | TradingStrategy;
       } | null);
   globalSlug?: string | null;
   user: {
@@ -596,6 +707,63 @@ export interface ForexSignalsSelect<T extends boolean = true> {
 }
 /**
  * This interface was referenced by `Config`'s JSON-Schema
+ * via the `definition` "market-stats_select".
+ */
+export interface MarketStatsSelect<T extends boolean = true> {
+  title?: T;
+  pair?: T;
+  category?: T;
+  timeframe?: T;
+  metricValue?: T;
+  summary?: T;
+  dataPoints?: T;
+  source?: T;
+  active?: T;
+  createdBy?: T;
+  updatedBy?: T;
+  updatedAt?: T;
+  createdAt?: T;
+}
+/**
+ * This interface was referenced by `Config`'s JSON-Schema
+ * via the `definition` "market-patterns_select".
+ */
+export interface MarketPatternsSelect<T extends boolean = true> {
+  name?: T;
+  patternType?: T;
+  bias?: T;
+  pairs?: T;
+  timeframe?: T;
+  howToRead?: T;
+  entryRules?: T;
+  invalidationRules?: T;
+  confidenceWeight?: T;
+  active?: T;
+  createdBy?: T;
+  updatedBy?: T;
+  updatedAt?: T;
+  createdAt?: T;
+}
+/**
+ * This interface was referenced by `Config`'s JSON-Schema
+ * via the `definition` "trading-strategies_select".
+ */
+export interface TradingStrategiesSelect<T extends boolean = true> {
+  name?: T;
+  pair?: T;
+  timeframe?: T;
+  direction?: T;
+  status?: T;
+  rules?: T;
+  riskRules?: T;
+  conversationNote?: T;
+  createdBy?: T;
+  updatedBy?: T;
+  updatedAt?: T;
+  createdAt?: T;
+}
+/**
+ * This interface was referenced by `Config`'s JSON-Schema
  * via the `definition` "payload-kv_select".
  */
 export interface PayloadKvSelect<T extends boolean = true> {
@@ -677,7 +845,15 @@ export interface CollectionsWidget {
 export interface CollectionQueryWidget {
   data?: {
     title?: string | null;
-    relatedCollection: 'admins' | 'media' | 'folders' | 'tags' | 'forex-signals';
+    relatedCollection:
+      | 'admins'
+      | 'media'
+      | 'folders'
+      | 'tags'
+      | 'forex-signals'
+      | 'market-stats'
+      | 'market-patterns'
+      | 'trading-strategies';
     where?:
       | {
           [k: string]: unknown;
@@ -699,7 +875,18 @@ export interface CollectionQueryWidget {
  */
 export interface ActivityWidget {
   data?: {
-    excludedCollections?: ('admins' | 'media' | 'folders' | 'tags' | 'forex-signals')[] | null;
+    excludedCollections?:
+      | (
+          | 'admins'
+          | 'media'
+          | 'folders'
+          | 'tags'
+          | 'forex-signals'
+          | 'market-stats'
+          | 'market-patterns'
+          | 'trading-strategies'
+        )[]
+      | null;
   };
   width: 'small' | 'medium' | 'large' | 'x-large' | 'full';
 }

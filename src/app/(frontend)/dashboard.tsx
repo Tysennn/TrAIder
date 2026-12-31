@@ -3,6 +3,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { signOut } from './auth-actions'
 import DemoTradingDesk from './demo-trading-desk'
+import KnowledgeBase from './knowledge-base'
+import StrategyChat from './strategy-chat'
 import { useWorkspaceTheme, type Theme } from './workspace-theme'
 import { Mt5ConnectedCard, Mt5Setup, useMt5Connection, useMt5Overview, type Mt5Market, type Mt5Performance } from './mt5'
 import { actions, demoSignals, isDecision, isPair, markets, pairs, periods, type Decision, type Pair, type Period, type Signal } from '@/lib/forex'
@@ -26,6 +28,8 @@ const paths = {
   info: <><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/></>,
   shield: <><path d="M12 3 4 6v5c0 5 4 8 8 10 4-2 8-5 8-10V6Zm-3 9 2 2 4-4"/></>,
   profile: <><circle cx="12" cy="8" r="3.5"/><path d="M5 20v-1a7 7 0 0 1 14 0v1"/></>,
+  knowledge: <><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v16H6.5A2.5 2.5 0 0 0 4 21.5z"/><path d="M8 7h8m-8 4h6"/></>,
+  chat: <><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></>,
   theme: <path d="M20.5 14a8.5 8.5 0 0 1-10.5-10.5A8.5 8.5 0 1 0 20.5 14Z"/>,
   logout: <path d="M10 4H5v16h5m-1-8h11m-4-4 4 4-4 4"/>,
   close: <path d="m6 6 12 12M18 6 6 18"/>,
@@ -36,8 +40,12 @@ function Icon({ name, size = 18 }: { name: keyof typeof paths; size?: number }) 
 }
 
 const nav = [
-  { name: 'Trade', icon: 'overview' }, { name: 'Markets', icon: 'markets' },
-  { name: 'Decision Log', icon: 'logs' }, { name: 'MCP Connector', icon: 'plug' },
+  { name: 'Trade', icon: 'overview' },
+  { name: 'Markets', icon: 'markets' },
+  { name: 'Knowledge Base', icon: 'knowledge' },
+  { name: 'Strategy Chat', icon: 'chat' },
+  { name: 'Decision Log', icon: 'logs' },
+  { name: 'MCP Connector', icon: 'plug' },
 ] as const
 type View = (typeof nav)[number]['name']
 type Source = 'demo' | 'shared'
@@ -228,7 +236,14 @@ function GenericConnector() {
     </section>
     <section className={`${panel} p-5 sm:p-6`}>
       <h2 className="font-display text-xl font-bold">Available tools</h2>
-      <div className="mt-4 grid gap-3">{[['list_markets', 'Lists supported currency pairs and decision states.'], ['get_decision_log', 'Reads the reasons, confidence and timestamps for a selected pair. Pass source: "demo" for simulated examples.']].map(([name, description]) => <div key={name} className="rounded-lg border border-line bg-[#1d1a2a] p-3"><code className="font-mono text-sm text-violet">{name}</code><p className="mt-1 text-sm leading-relaxed text-muted">{description}</p></div>)}</div>
+      <div className="mt-4 grid gap-3">{[
+        ['list_markets', 'Lists supported currency pairs and decision states.'],
+        ['get_decision_log', 'Reads the reasons, confidence and timestamps for a selected pair. Pass source: "demo" for simulated examples.'],
+        ['get_market_stats', 'Reads active forex statistics inserted in the Knowledge Base.'],
+        ['get_market_patterns', 'Reads active market reading patterns, entry rules, and invalidation rules.'],
+        ['get_trading_strategies', 'Reads active pre-trade strategies saved from Strategy Chat.'],
+        ['save_trading_strategy', 'Saves a new strategy draft into TrAIder for review before trading.'],
+      ].map(([name, description]) => <div key={name} className="rounded-lg border border-line bg-[#1d1a2a] p-3"><code className="font-mono text-sm text-violet">{name}</code><p className="mt-1 text-sm leading-relaxed text-muted">{description}</p></div>)}</div>
       <p className="mt-4 text-sm leading-relaxed text-muted">Authorize with a Payload admin account when prompted. The connector reads only decisions marked “Share publicly” or explicitly requested demo data. It cannot place orders.</p>
       <a href="/admin" className={`${secondary} mt-4`}>Open Payload Admin <Icon name="external" size={16}/></a>
     </section>
@@ -390,6 +405,8 @@ export default function HomePage({ displayName }: { displayName?: string }) {
   const description: Record<View, string> = {
     Trade: 'Trading workspace',
     Markets: 'Choose a currency pair to monitor in the terminal.',
+    'Knowledge Base': 'Insert forex statistics and market reading patterns for your AI bot.',
+    'Strategy Chat': 'Discuss and add trading strategies before executing trades.',
     'Decision Log': connected ? 'Review and filter the decisions for your selected market.' : 'Review and filter logged bot decisions.',
     'MCP Connector': 'Verify your Exness account through MetaTrader 5 before showing it on your dashboard.',
   }
@@ -461,6 +478,8 @@ export default function HomePage({ displayName }: { displayName?: string }) {
           {account && <Mt5ConnectedCard account={account} openSetup={() => changeView('MCP Connector')}/>}
           {connected && <PerformanceCards data={performance} message={mt5Message}/>}
         </div>}
+        {view === 'Knowledge Base' && <KnowledgeBase selectedPair={pair}/>}
+        {view === 'Strategy Chat' && <StrategyChat selectedPair={pair} selectedPeriod={period}/>}
         {view === 'Decision Log' && <DecisionLog rows={rows} filter={filter} setFilter={setFilter} full onExpand={linkToLog} loading={loading} error={error} now={now}/>}
         {view === 'Markets' && <section className="grid gap-3 sm:grid-cols-2" aria-label="Available forex markets">{pairs.map((item) => <button key={item} aria-pressed={pair === item} onClick={() => { choosePair(item); changeView('Trade') }} className={`${panel} flex min-h-24 items-center justify-between gap-2 p-4 text-left hover:border-violet/70 ${pair === item ? 'border-violet/50' : ''}`}><span className="flex min-w-0 items-center gap-2.5"><PairFlags pair={item}/><span><span className="block font-display text-lg font-bold">{item}</span><span className="block text-sm text-muted">{markets[item].name}</span></span></span><span className="text-violet">{pair === item ? 'Selected' : <Icon name="arrow" size={16}/>}</span></button>)}</section>}
         {view === 'MCP Connector' && <>

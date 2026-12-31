@@ -10,6 +10,9 @@ import { Media } from './collections/Media'
 import { Folders } from './collections/Folders'
 import { Tags } from './collections/Tags'
 import { ForexSignals } from './collections/ForexSignals'
+import { MarketStats } from './collections/MarketStats'
+import { MarketPatterns } from './collections/MarketPatterns'
+import { TradingStrategies } from './collections/TradingStrategies'
 import { forexTools } from './lib/forex-server'
 
 const filename = fileURLToPath(import.meta.url)
@@ -41,7 +44,7 @@ export default buildConfig({
     fallbackLanguage: 'en',
     supportedLanguages: { 'en': adminLanguage },
   },
-  collections: [Admins, Media, Folders, Tags, ForexSignals],
+  collections: [Admins, Media, Folders, Tags, ForexSignals, MarketStats, MarketPatterns, TradingStrategies],
   typescript: {
     outputFile: path.resolve(dirname, 'payload-types.ts'),
   },
