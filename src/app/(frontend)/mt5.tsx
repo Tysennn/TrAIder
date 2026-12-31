@@ -6,6 +6,7 @@ import type { Pair, Period } from '@/lib/forex'
 const endpoint = 'http://127.0.0.1:8765/mcp'
 const pairEndpoint = 'http://127.0.0.1:8765/pair'
 const tokenStorageKey = 'traider.mt5.bridgeToken'
+const savedAccountStorageKey = 'traider.mt5.savedAccount'
 const pairTimeoutMs = 70000
 const warnings: Record<string, string> = {
   invalid_login: 'Enter the numeric MT5 login shown in your Exness Personal Area.',
@@ -20,6 +21,7 @@ const warnings: Record<string, string> = {
 
 export type Mt5Money = { value: number; digits: number; currency: string }
 type Verified = { status: 'verified'; server: string; company: string; loginTail: string; mode: 'demo' | 'real'; equity?: Mt5Money; balance?: Mt5Money }
+type SavedAccount = { login: string; server: string; mode: 'demo' | 'real' }
 type Connection = { state: 'idle' | 'pairing' | 'checking' | 'connected' | 'warning'; account?: Verified; message?: string; pairingNumber?: string }
 type Credentials = { login: string; server: string }
 export type Mt5Candle = { time: number; open: number; high: number; low: number; close: number; volume: number }
@@ -55,6 +57,46 @@ function writeStoredToken(token: string) {
 function removeStoredToken() {
   try {
     window.localStorage.removeItem(tokenStorageKey)
+  } catch {
+    // Ignore storage removal errors.
+  }
+}
+
+function isSavedAccount(value: unknown): value is SavedAccount {
+  if (!value || typeof value !== 'object') return false
+  const candidate = value as Partial<SavedAccount>
+  return typeof candidate.login === 'string' && /^[1-9][0-9]{0,18}$/.test(candidate.login)
+    && typeof candidate.server === 'string' && /^exness[-a-z0-9. ]{1,63}$/i.test(candidate.server)
+    && (candidate.mode === 'demo' || candidate.mode === 'real')
+}
+
+function readSavedAccount(): SavedAccount | null {
+  try {
+    const raw = window.localStorage.getItem(savedAccountStorageKey)
+    if (!raw) return null
+    const parsed: unknown = JSON.parse(raw)
+    return isSavedAccount(parsed)
+      ? { login: parsed.login, server: parsed.server, mode: parsed.mode }
+      : null
+  } catch {
+    return null
+  }
+}
+
+function writeSavedAccount(account: SavedAccount) {
+  try {
+    window.localStorage.setItem(
+      savedAccountStorageKey,
+      JSON.stringify({ login: account.login, server: account.server, mode: account.mode }),
+    )
+  } catch {
+    // Keep working in memory when storage is unavailable.
+  }
+}
+
+function removeSavedAccount() {
+  try {
+    window.localStorage.removeItem(savedAccountStorageKey)
   } catch {
     // Ignore storage removal errors.
   }
@@ -138,6 +180,7 @@ function verified(value: unknown): value is Verified {
 export function useMt5Connection() {
   const [connection, setConnection] = useState<Connection>({ state: 'idle' })
   const [paired, setPaired] = useState(false)
+  const [savedAccount, setSavedAccount] = useState<SavedAccount | null>(null)
   const tokenRef = useRef<string | null>(null)
   const controller = useRef<AbortController | null>(null)
   const session = useRef<(Credentials & { token: string; protocol: string; signal: AbortSignal }) | null>(null)
@@ -149,6 +192,8 @@ export function useMt5Connection() {
       tokenRef.current = stored
       setPaired(true)
     }
+    const storedAccount = readSavedAccount()
+    if (storedAccount) setSavedAccount(storedAccount)
   }, [])
 
   function stop() {
@@ -199,6 +244,9 @@ export function useMt5Connection() {
             throw new Error(typeof status === 'string' && Object.hasOwn(warnings, status) ? warnings[status] : 'MT5 could not verify this login and server.')
           }
           session.current = { login, server, token, protocol, signal: active.signal }
+          const nextSaved: SavedAccount = { login, server, mode: account.mode }
+          writeSavedAccount(nextSaved)
+          setSavedAccount(nextSaved)
           setConnection({ state: 'connected', account })
           timer.current = setTimeout(() => void check(), 10000)
         } catch (error) {
@@ -286,10 +334,17 @@ export function useMt5Connection() {
   return {
     connection,
     paired,
+    savedAccount,
     connect,
     readOverview,
     disconnect: () => { stop(); setConnection({ state: 'idle' }) },
-    forgetBrowser: () => { stop(); clearToken(); setConnection({ state: 'idle' }) },
+    forgetBrowser: () => {
+      stop()
+      clearToken()
+      removeSavedAccount()
+      setSavedAccount(null)
+      setConnection({ state: 'idle' })
+    },
   }
 }
 
@@ -334,7 +389,7 @@ export function Mt5ConnectedCard({ account, openSetup }: { account: Verified; op
   </section>
 }
 
-export function Mt5Setup({ connection, paired, connect, disconnect, forgetBrowser }: Omit<ReturnType<typeof useMt5Connection>, 'readOverview'>) {
+export function Mt5Setup({ connection, paired, savedAccount, connect, disconnect, forgetBrowser }: Omit<ReturnType<typeof useMt5Connection>, 'readOverview'>) {
   const [origin, setOrigin] = useState('')
   const [login, setLogin] = useState('')
   const [server, setServer] = useState('')
@@ -345,8 +400,14 @@ export function Mt5Setup({ connection, paired, connect, disconnect, forgetBrowse
     event.preventDefault()
     void connect({ login: login.trim(), server: server.trim() })
   }
+  function quickConnect(account: SavedAccount) {
+    setLogin(account.login)
+    setServer(account.server)
+    void connect({ login: account.login, server: account.server })
+  }
   const pairing = connection.state === 'pairing'
   const busy = pairing || connection.state === 'checking'
+  const canForget = (paired || Boolean(savedAccount)) && !busy
 
   return <>
     {connection.account && <Mt5ConnectedCard account={connection.account}/>}
@@ -357,6 +418,17 @@ export function Mt5Setup({ connection, paired, connect, disconnect, forgetBrowse
           <span className="rounded-md border border-violet/25 bg-[#29213d] px-2.5 py-1 text-xs font-bold text-violet">READ ONLY</span>
         </div>
         <p className="mt-2 text-sm leading-relaxed text-muted">Use the login and server in your Exness Personal Area. The bridge checks the active MT5 session, not the account number format alone.</p>
+        {savedAccount && connection.state !== 'connected' && <div className="mt-5">
+          <p className="mb-2 text-sm font-semibold">Quick access</p>
+          <button type="button" disabled={busy} onClick={() => quickConnect(savedAccount)}
+            className="flex min-h-11 w-full items-center justify-between gap-3 rounded-lg border border-violet/35 bg-[#241d34] px-4 py-3 text-left hover:border-violet/70 disabled:cursor-wait disabled:opacity-70">
+            <span className="min-w-0">
+              <span className="block text-sm font-semibold text-ink">{savedAccount.mode === 'real' ? 'Real' : 'Demo'} account ending in {savedAccount.login.slice(-4)}</span>
+              <span className="mt-0.5 block text-sm text-muted wrap-break-word">{savedAccount.server}</span>
+            </span>
+            <span className="shrink-0 text-sm font-semibold text-violet">{busy ? 'Checking…' : 'Reconnect'}</span>
+          </button>
+        </div>}
         <form className="mt-5 space-y-4" onSubmit={submit}>
           <div className="rounded-lg border border-line bg-[#1d1b29] px-3 py-2.5"><p className="text-sm font-semibold">Broker · Exness</p><p className="mt-1 text-sm text-muted">All Exness entities. The legal company name is read from MT5.</p></div>
           <fieldset disabled={busy || connection.state === 'connected'} className="grid gap-4 disabled:opacity-80">
@@ -372,7 +444,7 @@ export function Mt5Setup({ connection, paired, connect, disconnect, forgetBrowse
           <div className="flex flex-wrap gap-2">
             {connection.state !== 'connected' && <button type="submit" disabled={busy} className="min-h-11 rounded-lg bg-[#bc9aff] px-4 text-sm font-bold text-[#201137] hover:bg-[#ceb5ff] disabled:cursor-wait">{pairing ? 'Waiting for approval…' : busy ? 'Verifying with MT5…' : 'Verify and connect'}</button>}
             {(busy || connection.state === 'connected') && <button type="button" onClick={disconnect} className={button}>{busy ? 'Cancel' : 'Disconnect'}</button>}
-            {paired && !busy && <button type="button" onClick={forgetBrowser} className={button}>Forget this browser</button>}
+            {canForget && <button type="button" onClick={forgetBrowser} className={button}>Forget this browser</button>}
           </div>
         </form>
       </section>
@@ -387,7 +459,7 @@ export function Mt5Setup({ connection, paired, connect, disconnect, forgetBrowse
           </li>
           <li>Keep the bridge window open. Click Verify and connect, confirm the 4-digit number and website origin in the bridge window, and approve this browser once. Allow local network access if prompted.</li>
         </ol>
-        <p className="mt-4 border-t border-line pt-4 text-sm leading-relaxed text-muted">Your MT5 password never enters Pipline. Disconnecting keeps this browser paired for 30 days; use Forget this browser or run the bridge with <code className="font-mono text-ink">--reset</code> to revoke access.</p>
+        <p className="mt-4 border-t border-line pt-4 text-sm leading-relaxed text-muted">Your MT5 password never enters Pipline. Your MT5 login, server, and account type are remembered in this browser for Quick access (never your password, balance, or equity). Disconnecting keeps the pairing and saved account; use Forget this browser to remove both, or run the bridge with <code className="font-mono text-ink">--reset</code> to revoke pairing.</p>
       </section>
     </div>
   </>
