@@ -1,5 +1,7 @@
-import type { CollectionConfig } from 'payload'
+import type { Access, CollectionConfig } from 'payload'
 import { patternBiases, patternTypes, scopeTimeframes } from '../lib/knowledge'
+
+const isAdmin: Access = ({ req }) => req.user?.collection === 'admins'
 
 export const MarketPatterns: CollectionConfig = {
   slug: 'market-patterns',
@@ -11,9 +13,9 @@ export const MarketPatterns: CollectionConfig = {
   defaultSort: '-updatedAt',
   access: {
     read: () => true,
-    create: () => true,
-    update: () => true,
-    delete: () => true,
+    create: isAdmin,
+    update: isAdmin,
+    delete: isAdmin,
   },
   fields: [
     { name: 'name', type: 'text', required: true, maxLength: 160 },

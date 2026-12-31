@@ -1,5 +1,6 @@
 import config from '@payload-config'
 import { getPayload } from 'payload'
+import { requireAdmin } from '@/lib/api-auth'
 import { readTradingStrategies } from '@/lib/forex-server'
 import { isOneOf, scopePairs, scopeTimeframes, strategyDirections, strategyStatuses } from '@/lib/knowledge'
 
@@ -16,13 +17,15 @@ export async function GET() {
 
 export async function POST(request: Request) {
   try {
+    const auth = await requireAdmin(request)
+    if (auth instanceof Response) return auth
+    const { payload } = auth
     const body = await request.json() as Record<string, unknown>
     const name = typeof body.name === 'string' ? body.name.trim().slice(0, 160) : ''
     const rules = typeof body.rules === 'string' ? body.rules.trim().slice(0, 4000) : ''
     if (!name || !rules) {
       return Response.json({ error: 'Strategy name and rules are required.' }, { status: 400, headers })
     }
-    const payload = await getPayload({ config })
     const doc = await payload.create({
       collection: 'trading-strategies',
       data: {
@@ -44,12 +47,14 @@ export async function POST(request: Request) {
 
 export async function PATCH(request: Request) {
   try {
+    const auth = await requireAdmin(request)
+    if (auth instanceof Response) return auth
+    const { payload } = auth
     const body = await request.json() as Record<string, unknown>
     const id = body.id
     if ((typeof id !== 'string' && typeof id !== 'number') || !isOneOf(strategyStatuses, body.status)) {
       return Response.json({ error: 'Valid id and status are required.' }, { status: 400, headers })
     }
-    const payload = await getPayload({ config })
     await payload.update({ collection: 'trading-strategies', id, data: { status: body.status } })
     return Response.json({ ok: true }, { headers })
   } catch {
@@ -59,9 +64,11 @@ export async function PATCH(request: Request) {
 
 export async function DELETE(request: Request) {
   try {
+    const auth = await requireAdmin(request)
+    if (auth instanceof Response) return auth
+    const { payload } = auth
     const id = new URL(request.url).searchParams.get('id')
     if (!id) return Response.json({ error: 'Missing id parameter.' }, { status: 400, headers })
-    const payload = await getPayload({ config })
     await payload.delete({ collection: 'trading-strategies', id })
     return Response.json({ ok: true }, { headers })
   } catch {

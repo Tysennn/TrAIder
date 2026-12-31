@@ -314,7 +314,7 @@ export default function DemoTradingDesk({
       </div>
       {connected && (riskSkipReason || !newsAllowed) && <p role="status" className="rounded-lg border border-amber/30 bg-[#32281f] px-3 py-2 text-xs text-amber">{riskSkipReason || newsStatus}</p>}
       <fieldset disabled={!connected || busyAction}>
-        <legend className="mb-2 text-sm font-semibold text-muted">Bridge bot · H4 Trend-Breakout (EMA 50/200 + ADX 25)</legend>
+        <legend className="mb-2 text-sm font-semibold text-muted">Bridge bot · H4 EMA 50/200 + H1 20-bar Breakout</legend>
         <div className="flex flex-wrap gap-2">
           <button type="button" className={positive} disabled={botRunning || !tradingEnabled || haltedByDrawdown} onClick={() => void handleStartBot()}>Start bot</button>
           <button type="button" className={control} disabled={!botRunning} onClick={() => void handleStopBot()}>Stop bot</button>
@@ -383,7 +383,7 @@ export default function DemoTradingDesk({
     <section className={card} aria-labelledby="demo-bot-log-title">
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
         <h3 id="demo-bot-log-title" className="text-sm font-semibold">Bot activity log <span className="ml-1 text-muted">({activityLog.length})</span></h3>
-        <span className="rounded-md border border-violet/25 bg-[#29213d] px-2 py-0.5 text-xs font-bold text-violet">H4 TREND</span>
+        <span className="rounded-md border border-violet/25 bg-[#29213d] px-2 py-0.5 text-xs font-bold text-violet">H4/H1</span>
       </div>
       <div className="max-h-56 min-h-[5rem] overflow-auto focus-visible:outline-2 focus-visible:outline-violet" tabIndex={0} role="region" aria-label="Bridge bot activity log">
         <table className="w-full min-w-[32rem] text-left text-sm tabular-nums">
@@ -391,7 +391,7 @@ export default function DemoTradingDesk({
             <tr>{['Time (UTC)', 'Event', 'Reason'].map((heading) => <th key={heading} scope="col" className="py-2 pr-3 font-medium last:pr-0">{heading}</th>)}</tr>
           </thead>
           <tbody>
-            {!activityLog.length && <tr><td colSpan={3} className="py-3 text-muted">{connected ? 'No bot activity yet. Start the bot to evaluate closed H4 candles.' : 'Connect MT5 to view bot activity.'}</td></tr>}
+            {!activityLog.length && <tr><td colSpan={3} className="py-3 text-muted">{connected ? 'No bot activity yet. Start the bot to evaluate closed H1 candles.' : 'Connect MT5 to view bot activity.'}</td></tr>}
             {activityLog.map((entry) => {
               const eventClass = entry.level === 'error' ? 'text-rose' : entry.level === 'warn' ? 'text-amber' : 'text-ink'
               return <tr key={entry.id} className="border-b border-line last:border-0">

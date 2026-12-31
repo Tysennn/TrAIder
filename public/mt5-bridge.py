@@ -25,7 +25,7 @@ HOST = "127.0.0.1"
 PORT = 8765
 MCP_PATH = "/mcp"
 PAIR_PATH = "/pair"
-BRIDGE_VERSION = "2.1.0"
+BRIDGE_VERSION = "2.2.0"
 MAX_UPDATE_BODY_BYTES = 512 * 1024
 MAX_PAIR_BODY_BYTES = 256
 PAIR_TIMEOUT_SECONDS = 60.0
@@ -47,21 +47,25 @@ MAX_SPREAD_POINTS = 20
 SLIPPAGE_POINTS = 5.0
 COMMISSION_PER_LOT = 0.0
 ATR_PERIOD = 14
-ATR_SL_MULTIPLIER = 2.0
+ATR_SL_MULTIPLIER = 1.5
 SL_TP_RR = 2.0
 H4_EMA_FAST = 50
 H4_EMA_SLOW = 200
-H4_ADX_PERIOD = 14
-H4_ADX_MIN = 25.0
-H4_ENTRY_LOOKBACK = 20
-H4_EXIT_LOOKBACK = 10
-BOT_CANDLE_COUNT = 260
-MIN_BOT_CANDLES = 220
+H1_ENTRY_LOOKBACK = 20
+H1_EXIT_LOOKBACK = 10
+BOT_H4_CANDLE_COUNT = 260
+MIN_H4_CANDLES = 205
+BOT_H1_CANDLE_COUNT = 60
+MIN_H1_CANDLES = 25
+H1_SECONDS = 3600
 H4_SECONDS = 4 * 3600
-MAX_CANDLE_STALE_SECONDS = 2 * H4_SECONDS
+MAX_CANDLE_STALE_SECONDS = 2 * H1_SECONDS
 SESSION_START_HOUR = 8
 SESSION_END_HOUR = 17
 WEEKEND_CLOSE_HOUR = 20
+NEWS_FEED_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
+NEWS_FETCH_INTERVAL_SECONDS = 3600.0
+MAX_NEWS_BODY_BYTES = 2 * 1024 * 1024
 NEWS_WINDOW_SECONDS = 30 * 60
 NEWS_CACHE_MAX_AGE_SECONDS = 24 * 3600
 BOT_POLL_SECONDS = 30.0
@@ -192,12 +196,13 @@ def _default_fetch_bridge(url: str) -> bytes:
         return data
 
 
-def perform_self_update(
+def stage_self_update(
     origin: str,
     script_path: Path | None = None,
     *,
     fetch_fn: Callable[[str], bytes] | None = None,
 ) -> dict[str, Any]:
+    """Download and validate a bridge update without modifying the file yet."""
     target = script_path if script_path is not None else Path(__file__).resolve()
     clean_origin = origin.rstrip("/")
     parsed = urlsplit(clean_origin)
@@ -235,10 +240,25 @@ def perform_self_update(
         return {
             "status": "up_to_date",
             "version": BRIDGE_VERSION,
+            "oldHash": old_hash,
             "hash": new_hash,
             "message": "mt5-bridge.py is already up to date.",
         }
 
+    return {
+        "status": "ready",
+        "target": target,
+        "newBytes": bytes(new_bytes),
+        "oldHash": old_hash,
+        "hash": new_hash,
+    }
+
+
+def apply_staged_update(staged: dict[str, Any]) -> dict[str, Any]:
+    target: Path = staged["target"]
+    new_bytes: bytes = staged["newBytes"]
+    old_hash: str = staged["oldHash"]
+    new_hash: str = staged["hash"]
     backup_path = target.with_suffix(target.suffix + ".bak")
     try:
         if target.exists():
@@ -265,6 +285,18 @@ def perform_self_update(
         "hash": new_hash,
         "message": "mt5-bridge.py updated. Restarting bridge…",
     }
+
+
+def perform_self_update(
+    origin: str,
+    script_path: Path | None = None,
+    *,
+    fetch_fn: Callable[[str], bytes] | None = None,
+) -> dict[str, Any]:
+    staged = stage_self_update(origin, script_path, fetch_fn=fetch_fn)
+    if staged.get("status") != "ready":
+        return staged
+    return apply_staged_update(staged)
 
 
 def load_paired(store_path: Path) -> list[dict[str, Any]]:
@@ -796,44 +828,6 @@ def _compute_ema_series(values: list[float], period: int) -> list[float]:
     return series
 
 
-def _compute_adx(bars: list[dict[str, Any]], period: int = H4_ADX_PERIOD) -> float | None:
-    if len(bars) < period * 2 + 1:
-        return None
-    tr = [0.0]
-    pdm = [0.0]
-    mdm = [0.0]
-    for i in range(1, len(bars)):
-        h = float(bars[i]["high"])
-        l = float(bars[i]["low"])
-        pc = float(bars[i - 1]["close"])
-        ph = float(bars[i - 1]["high"])
-        pl = float(bars[i - 1]["low"])
-        up = h - ph
-        dn = pl - l
-        tr.append(max(h - l, abs(h - pc), abs(l - pc)))
-        pdm.append(up if up > dn and up > 0 else 0.0)
-        mdm.append(dn if dn > up and dn > 0 else 0.0)
-    atr_s = sum(tr[1 : period + 1])
-    ps = sum(pdm[1 : period + 1])
-    ms = sum(mdm[1 : period + 1])
-    dx_vals: list[float] = []
-    adx_val: float | None = None
-    for i in range(period, len(bars)):
-        if i > period:
-            atr_s = atr_s - atr_s / period + tr[i]
-            ps = ps - ps / period + pdm[i]
-            ms = ms - ms / period + mdm[i]
-        pdi = (100.0 * ps / atr_s) if atr_s > 0 else 0.0
-        mdi = (100.0 * ms / atr_s) if atr_s > 0 else 0.0
-        dx = (100.0 * abs(pdi - mdi) / (pdi + mdi)) if (pdi + mdi) > 0 else 0.0
-        dx_vals.append(dx)
-        if len(dx_vals) == period:
-            adx_val = sum(dx_vals) / period
-        elif len(dx_vals) > period and adx_val is not None:
-            adx_val = (adx_val * (period - 1) + dx) / period
-    return adx_val if adx_val is not None and math.isfinite(adx_val) else None
-
-
 def _floor_to_step(value: float, step: float) -> float:
     if step <= 0:
         return 0.0
@@ -885,6 +879,101 @@ def _calculate_order_size(
     return lot, lot * loss_per_lot, None
 
 
+def _parse_news_timestamp(value: Any) -> int | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return int(value) if math.isfinite(value) else None
+    if not isinstance(value, str) or not value.strip():
+        return None
+    raw = value.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return int(dt.timestamp())
+
+
+def _default_fetch_news_feed(url: str) -> bytes:
+    req = Request(url, headers={"Cache-Control": "no-cache", "User-Agent": f"TrAIder-MT5-Bridge/{BRIDGE_VERSION}"})
+    with urlopen(req, timeout=15) as resp:
+        data = resp.read(MAX_NEWS_BODY_BYTES + 1)
+        if len(data) > MAX_NEWS_BODY_BYTES:
+            raise ValueError("News calendar response exceeded size limit.")
+        return data
+
+
+def convert_ff_calendar_payload(raw_items: Any, now: float) -> dict[str, Any]:
+    if not isinstance(raw_items, list):
+        raise ValueError("News calendar feed must be a JSON array.")
+    events: list[dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        currency = str(item.get("country") or item.get("currency") or "").strip().upper()
+        impact = str(item.get("impact") or "").strip().lower()
+        title = str(item.get("title") or "").strip()
+        ts = _parse_news_timestamp(item.get("date") if "date" in item else item.get("time"))
+        if not currency or ts is None:
+            continue
+        events.append({
+            "currency": currency,
+            "impact": impact,
+            "time": ts,
+            "title": title,
+        })
+    return {"updatedAt": int(now), "events": events}
+
+
+def fetch_and_save_news_calendar(
+    news_path: Path | None = None,
+    now: float | None = None,
+    *,
+    fetch_fn: Callable[[str], bytes] | None = None,
+) -> dict[str, Any]:
+    ts = float(now if now is not None else time.time())
+    resolved = news_path if news_path is not None else default_news_calendar_path()
+    fetcher = fetch_fn if fetch_fn is not None else _default_fetch_news_feed
+    raw_bytes = fetcher(NEWS_FEED_URL)
+    raw_items = json.loads(raw_bytes.decode("utf-8"))
+    payload = convert_ff_calendar_payload(raw_items, ts)
+    _atomic_write_json(resolved, payload)
+    return payload
+
+
+class _NewsCalendarRefresher:
+    """Rate-limits news calendar fetches to at most once per hour."""
+
+    def __init__(self, news_path: Path, fetch_fn: Callable[[str], bytes] | None = None):
+        self._news_path = news_path
+        self._fetch_fn = fetch_fn
+        self._lock = Lock()
+        self._last_attempt: float | None = None
+
+    def maybe_refresh(self, now: float) -> bool:
+        with self._lock:
+            if self._last_attempt is not None and (now - self._last_attempt) < NEWS_FETCH_INTERVAL_SECONDS:
+                return False
+            # Also honor an existing fresh cache on disk so restarts do not hammer the feed.
+            try:
+                existing = json.loads(self._news_path.read_text(encoding="utf-8"))
+                updated_at = existing.get("updatedAt") if isinstance(existing, dict) else None
+                if isinstance(updated_at, (int, float)) and not isinstance(updated_at, bool):
+                    if 0 <= (now - float(updated_at)) < NEWS_FETCH_INTERVAL_SECONDS:
+                        self._last_attempt = float(updated_at)
+                        return False
+            except (FileNotFoundError, OSError, json.JSONDecodeError, ValueError):
+                pass
+            self._last_attempt = now
+        try:
+            fetch_and_save_news_calendar(self._news_path, now, fetch_fn=self._fetch_fn)
+            return True
+        except Exception:
+            return False
+
+
 def _check_news_window(
     now: float,
     news_provider: Callable[[float], dict[str, Any]] | None = None,
@@ -929,53 +1018,77 @@ def _check_news_window(
     return True, "News window clear."
 
 
-def _evaluate_h4_trend_breakout(rates) -> dict[str, Any]:
-    """Evaluate closed H4 candles for EMA 50/200 trend + ADX >= 25 + 20-bar entry / 10-bar exit."""
-    if rates is None or len(rates) < MIN_BOT_CANDLES:
-        return {"entry": None, "exitLong": False, "exitShort": False, "reason": f"Insufficient closed H4 candles (need {MIN_BOT_CANDLES})."}
-    bars = sorted(rates, key=lambda bar: int(bar["time"]))
-    closes = [_safe_float(bar["close"], math.nan) for bar in bars]
-    if any(not math.isfinite(c) or c <= 0 for c in closes):
-        return {"entry": None, "exitLong": False, "exitShort": False, "reason": "Invalid H4 candle prices."}
-
-    fast_series = _compute_ema_series(closes, H4_EMA_FAST)
-    slow_series = _compute_ema_series(closes, H4_EMA_SLOW)
-    adx = _compute_adx(bars, H4_ADX_PERIOD)
-    if not fast_series or not slow_series or adx is None:
+def evaluate_trend_breakout_signal(
+    *,
+    h4_fast: float,
+    h4_slow: float,
+    h1_close: float,
+    prev_20_high: float,
+    prev_20_low: float,
+    prev_10_high: float,
+    prev_10_low: float,
+) -> dict[str, Any]:
+    """Shared pure rule function used by BOTH the live bot and backtest."""
+    if any(not math.isfinite(x) for x in (h4_fast, h4_slow, h1_close, prev_20_high, prev_20_low, prev_10_high, prev_10_low)):
         return {"entry": None, "exitLong": False, "exitShort": False, "reason": "Indicators not ready."}
 
-    fast = fast_series[-1]
-    slow = slow_series[-1]
-    latest_close = float(bars[-1]["close"])
-
-    prev_10_high = max(float(b["high"]) for b in bars[-1 - H4_EXIT_LOOKBACK : -1])
-    prev_10_low = min(float(b["low"]) for b in bars[-1 - H4_EXIT_LOOKBACK : -1])
-    exit_long = latest_close < prev_10_low
-    exit_short = latest_close > prev_10_high
-
-    prev_20_high = max(float(b["high"]) for b in bars[-1 - H4_ENTRY_LOOKBACK : -1])
-    prev_20_low = min(float(b["low"]) for b in bars[-1 - H4_ENTRY_LOOKBACK : -1])
+    exit_long = h1_close < prev_10_low
+    exit_short = h1_close > prev_10_high
 
     entry: str | None = None
-    if adx < H4_ADX_MIN:
-        reason = f"ADX {adx:.1f} below {H4_ADX_MIN:.0f}; trend too weak."
-    elif fast > slow and latest_close > prev_20_high:
+    if h4_fast > h4_slow and h1_close > prev_20_high:
         entry = "Buy"
-        reason = f"H4 EMA 50 > 200, ADX {adx:.1f}, close broke 20-bar high."
-    elif fast < slow and latest_close < prev_20_low:
+        reason = "H4 EMA 50 > 200 and H1 close broke previous 20-candle high."
+    elif h4_fast < h4_slow and h1_close < prev_20_low:
         entry = "Sell"
-        reason = f"H4 EMA 50 < 200, ADX {adx:.1f}, close broke 20-bar low."
+        reason = "H4 EMA 50 < 200 and H1 close broke previous 20-candle low."
     else:
-        trend = "bullish" if fast > slow else "bearish" if fast < slow else "flat"
-        reason = f"No 20-bar breakout (H4 trend {trend}, ADX {adx:.1f})."
+        trend = "bullish" if h4_fast > h4_slow else "bearish" if h4_fast < h4_slow else "flat"
+        reason = f"No H1 20-candle breakout (H4 trend {trend})."
 
     return {
         "entry": entry,
         "exitLong": exit_long,
         "exitShort": exit_short,
-        "adx": round(adx, 1),
         "reason": reason,
     }
+
+
+def evaluate_h4_h1_trend_breakout(h4_rates, h1_rates) -> dict[str, Any]:
+    """Evaluate closed H4 EMA 50/200 trend + closed H1 20-bar entry / 10-bar exit (no ADX)."""
+    if h4_rates is None or len(h4_rates) < MIN_H4_CANDLES:
+        return {"entry": None, "exitLong": False, "exitShort": False, "reason": f"Insufficient closed H4 candles (need {MIN_H4_CANDLES})."}
+    if h1_rates is None or len(h1_rates) < MIN_H1_CANDLES:
+        return {"entry": None, "exitLong": False, "exitShort": False, "reason": f"Insufficient closed H1 candles (need {MIN_H1_CANDLES})."}
+
+    h4_bars = sorted(h4_rates, key=lambda bar: int(bar["time"]))
+    h1_bars = sorted(h1_rates, key=lambda bar: int(bar["time"]))
+
+    h4_closes = [_safe_float(bar["close"], math.nan) for bar in h4_bars]
+    h1_closes = [_safe_float(bar["close"], math.nan) for bar in h1_bars]
+    if any(not math.isfinite(c) or c <= 0 for c in h4_closes) or any(not math.isfinite(c) or c <= 0 for c in h1_closes):
+        return {"entry": None, "exitLong": False, "exitShort": False, "reason": "Invalid H4/H1 candle prices."}
+
+    fast_series = _compute_ema_series(h4_closes, H4_EMA_FAST)
+    slow_series = _compute_ema_series(h4_closes, H4_EMA_SLOW)
+    if not fast_series or not slow_series:
+        return {"entry": None, "exitLong": False, "exitShort": False, "reason": "H4 EMAs not ready."}
+
+    latest_h1_close = float(h1_bars[-1]["close"])
+    prev_20_high = max(float(b["high"]) for b in h1_bars[-1 - H1_ENTRY_LOOKBACK : -1])
+    prev_20_low = min(float(b["low"]) for b in h1_bars[-1 - H1_ENTRY_LOOKBACK : -1])
+    prev_10_high = max(float(b["high"]) for b in h1_bars[-1 - H1_EXIT_LOOKBACK : -1])
+    prev_10_low = min(float(b["low"]) for b in h1_bars[-1 - H1_EXIT_LOOKBACK : -1])
+
+    return evaluate_trend_breakout_signal(
+        h4_fast=fast_series[-1],
+        h4_slow=slow_series[-1],
+        h1_close=latest_h1_close,
+        prev_20_high=prev_20_high,
+        prev_20_low=prev_20_low,
+        prev_10_high=prev_10_high,
+        prev_10_low=prev_10_low,
+    )
 
 
 def _execute_demo_order(
@@ -1061,10 +1174,10 @@ def _execute_demo_order(
         if spread_points > MAX_SPREAD_POINTS:
             return {"status": "spread_too_wide", "message": f"Spread ({spread_points:.1f} pts) exceeds limit ({MAX_SPREAD_POINTS} pts)."}
 
-        rates = mt5.copy_rates_from_pos(demo_symbol, getattr(mt5, "TIMEFRAME_H4", 16388), 1, ATR_PERIOD + 2)
+        rates = mt5.copy_rates_from_pos(demo_symbol, getattr(mt5, "TIMEFRAME_H1", 16385), 1, ATR_PERIOD + 2)
         atr = _compute_atr(rates, ATR_PERIOD)
         if atr is None:
-            return {"status": "volatility_unavailable", "message": "Not enough closed H4 candles to compute ATR stop-loss."}
+            return {"status": "volatility_unavailable", "message": "Not enough closed H1 candles to compute ATR stop-loss."}
 
         stops_level = max(int(getattr(info, "trade_stops_level", 0) or 0), int(getattr(info, "trade_freeze_level", 0) or 0))
         min_stop_dist = stops_level * point
@@ -1227,6 +1340,7 @@ class _DemoBot:
         poll_seconds: float = BOT_POLL_SECONDS,
         news_provider: Callable[[float], dict[str, Any]] | None = None,
         news_path: Path | None = None,
+        news_refresher: "_NewsCalendarRefresher | None" = None,
     ):
         self._mt5 = mt5
         self._terminal_lock = terminal_lock
@@ -1238,6 +1352,7 @@ class _DemoBot:
         self._poll_seconds = poll_seconds
         self._news_provider = news_provider
         self._news_path = news_path
+        self._news_refresher = news_refresher
 
         self._lock = Lock()
         self._stop_event = threading.Event()
@@ -1295,7 +1410,7 @@ class _DemoBot:
         with self._lock:
             next_candle = self._next_candle_time
             if self._running and (next_candle is None or next_candle <= int(now)):
-                next_candle = ((int(now) // H4_SECONDS) + 1) * H4_SECONDS
+                next_candle = ((int(now) // H1_SECONDS) + 1) * H1_SECONDS
             return {
                 "running": self._running,
                 "lastCandleTime": self._last_candle_time,
@@ -1316,12 +1431,12 @@ class _DemoBot:
             self._login = login
             self._server = server
             self._last_error = None
-            self._next_candle_time = ((int(now) // H4_SECONDS) + 1) * H4_SECONDS
+            self._next_candle_time = ((int(now) // H1_SECONDS) + 1) * H1_SECONDS
             self._stop_event.clear()
             if self._thread is None or not self._thread.is_alive():
                 self._thread = threading.Thread(target=self._loop, name="mt5-demo-bot", daemon=True)
                 self._thread.start()
-        self._append_log("Bot started", f"H4 trend-breakout (EMA 50/200 + ADX 25) bot started for {self._demo_symbol}.", at=now)
+        self._append_log("Bot started", f"H4 EMA 50/200 + H1 20-bar breakout bot started for {self._demo_symbol}.", at=now)
         return {"status": "ok", "running": True, "message": "Bot started in the bridge."}
 
     def stop(self, reason: str = "Stopped from the website.") -> dict[str, Any]:
@@ -1424,7 +1539,7 @@ class _DemoBot:
 
         with self._lock:
             self._last_checked_at = now
-            self._next_candle_time = ((int(now) // H4_SECONDS) + 1) * H4_SECONDS
+            self._next_candle_time = ((int(now) // H1_SECONDS) + 1) * H1_SECONDS
             pending_ticket = self._pending_close_ticket
             pending_open = self._pending_open_side
             pending_candle = self._pending_close_candle_time
@@ -1526,25 +1641,32 @@ class _DemoBot:
             self.stop("Bot stopped: 10% peak drawdown limit reached. Manual reset required.")
             return
 
-        rates = self._mt5.copy_rates_from_pos(self._demo_symbol, getattr(self._mt5, "TIMEFRAME_H4", 16388), 1, BOT_CANDLE_COUNT)
-        if rates is None or len(rates) < MIN_BOT_CANDLES:
-            msg = f"Insufficient closed H4 candles for {self._demo_symbol} (need at least {MIN_BOT_CANDLES})."
+        h4_rates = self._mt5.copy_rates_from_pos(self._demo_symbol, getattr(self._mt5, "TIMEFRAME_H4", 16388), 1, BOT_H4_CANDLE_COUNT)
+        h1_rates = self._mt5.copy_rates_from_pos(self._demo_symbol, getattr(self._mt5, "TIMEFRAME_H1", 16385), 1, BOT_H1_CANDLE_COUNT)
+        if h4_rates is None or len(h4_rates) < MIN_H4_CANDLES:
+            msg = f"Insufficient closed H4 candles for {self._demo_symbol} (need at least {MIN_H4_CANDLES})."
+            with self._lock:
+                self._last_error = msg
+            self._append_log("Skipped", msg, level="warn", at=now)
+            return
+        if h1_rates is None or len(h1_rates) < MIN_H1_CANDLES:
+            msg = f"Insufficient closed H1 candles for {self._demo_symbol} (need at least {MIN_H1_CANDLES})."
             with self._lock:
                 self._last_error = msg
             self._append_log("Skipped", msg, level="warn", at=now)
             return
 
-        bars = sorted(rates, key=lambda b: int(b["time"]))
-        latest_time = int(bars[-1]["time"])
+        h1_bars = sorted(h1_rates, key=lambda b: int(b["time"]))
+        latest_time = int(h1_bars[-1]["time"])
         with self._lock:
             self._last_candle_time = latest_time
 
-        # Refuse stale candle data (older than 2 H4 bars after candle close).
-        if (now - (latest_time + H4_SECONDS)) > MAX_CANDLE_STALE_SECONDS:
+        # Refuse stale candle data (older than 2 H1 bars after candle close).
+        if (now - (latest_time + H1_SECONDS)) > MAX_CANDLE_STALE_SECONDS:
             with self._lock:
                 already_logged = self._last_stale_logged_candle == latest_time
                 self._last_stale_logged_candle = latest_time
-                msg = "Stale H4 candle data; bot took no action."
+                msg = "Stale H1 candle data; bot took no action."
                 self._last_error = msg
             if not already_logged:
                 self._append_log("Skipped", msg, level="warn", candle_time=latest_time, at=now)
@@ -1555,11 +1677,11 @@ class _DemoBot:
                 return
             self._acted_candle_time = latest_time
 
-        signal = _evaluate_h4_trend_breakout(bars)
+        signal = evaluate_h4_h1_trend_breakout(h4_rates, h1_rates)
         open_positions = self._mt5.positions_get() or ()
         bot_positions = [p for p in open_positions if int(getattr(p, "magic", 0)) == BOT_MAGIC]
 
-        # Close bot's own positions on opposite 10-candle close exit regardless of blocks/limits.
+        # Close bot's own positions on opposite 10-candle H1 close exit regardless of blocks/limits.
         for pos in bot_positions:
             ticket = int(pos.ticket)
             is_buy = int(getattr(pos, "type", 0)) == 0
@@ -1583,7 +1705,7 @@ class _DemoBot:
                 return
             self._append_log(
                 "Closed",
-                f"Closed position #{ticket} on opposite 10-candle H4 close.",
+                f"Closed position #{ticket} on opposite 10-candle H1 close.",
                 ticket=ticket,
                 candle_time=latest_time,
                 at=now,
@@ -1605,6 +1727,8 @@ class _DemoBot:
             login = self._login
             server = self._server
         now = self._now_fn()
+        if self._news_provider is None and self._news_refresher is not None:
+            self._news_refresher.maybe_refresh(now)
         with self._terminal_lock:
             res = verify_account(self._mt5, login, server, lambda account: (self._run_tick(account, login, server, now) or {}))
         if res.get("status") != "verified":
@@ -1654,8 +1778,8 @@ def _read_demo_state_inner(
             if pt > 0:
                 spread_points = (tick.ask - tick.bid) / pt
 
-    # Fetch closed H4 candles for preview and display.
-    rates = mt5.copy_rates_from_pos(demo_symbol, getattr(mt5, "TIMEFRAME_H4", 16388), 1, 30)
+    # Fetch closed H1 candles for ATR stop calculation and display.
+    rates = mt5.copy_rates_from_pos(demo_symbol, getattr(mt5, "TIMEFRAME_H1", 16385), 1, 30)
     closed_candles = [] if rates is None else [
         {"time": int(bar["time"]), "open": float(bar["open"]), "high": float(bar["high"]),
          "low": float(bar["low"]), "close": float(bar["close"]), "volume": int(bar["tick_volume"])}
@@ -1694,7 +1818,7 @@ def _read_demo_state_inner(
             volume_step=_safe_float(getattr(info, "volume_step", 0.01), 0.01),
         )
     elif atr is None:
-        risk_skip_reason = "Insufficient H4 candles for ATR stop calculation."
+        risk_skip_reason = "Insufficient H1 candles for ATR stop calculation."
 
     return {
         "tradingEnabled": bool(allow_demo_trading),
@@ -1751,7 +1875,10 @@ def create_bridge(
     demo_state_path: Path | None = None,
     news_provider: Callable[[float], dict[str, Any]] | None = None,
     news_path: Path | None = None,
+    news_fetch_fn: Callable[[str], bytes] | None = None,
     prompt_fn: Callable[[str, str], str] | None = None,
+    update_prompt_fn: Callable[[str, str], str] | None = None,
+    update_fetch_fn: Callable[[str], bytes] | None = None,
     update_fn: Callable[[str], dict[str, Any]] | None = None,
     restart_fn: Callable[[], None] | None = None,
     pair_timeout: float = PAIR_TIMEOUT_SECONDS,
@@ -1765,6 +1892,8 @@ def create_bridge(
 
     resolved_store = store_path if store_path is not None else default_store_path()
     resolved_demo_state = demo_state_path if demo_state_path is not None else default_demo_state_path()
+    resolved_news_path = news_path if news_path is not None else default_news_calendar_path()
+    news_refresher = _NewsCalendarRefresher(resolved_news_path, fetch_fn=news_fetch_fn)
     store_lock = Lock()
     demo_state_lock = Lock()
     pair_state_lock = Lock()
@@ -1792,8 +1921,22 @@ def create_bridge(
         demo_symbol=demo_symbol,
         now_fn=now_fn,
         news_provider=news_provider,
-        news_path=news_path,
+        news_path=resolved_news_path,
+        news_refresher=news_refresher,
     )
+
+    def _has_open_bot_position() -> bool:
+        try:
+            with terminal_lock:
+                if not mt5.initialize(timeout=5000):
+                    return False
+                try:
+                    positions = mt5.positions_get() or ()
+                    return any(int(getattr(p, "magic", 0)) == BOT_MAGIC for p in positions)
+                finally:
+                    mt5.shutdown()
+        except Exception:
+            return False
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False))
     def get_bridge_info() -> dict[str, Any]:
@@ -1807,9 +1950,62 @@ def create_bridge(
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True))
     def update_bridge() -> dict[str, Any]:
-        """Download the latest mt5-bridge.py from the configured HTTPS origin and restart."""
-        updater = update_fn if update_fn is not None else (lambda orig: perform_self_update(orig))
-        result = updater(origin)
+        """Stage latest mt5-bridge.py from HTTPS origin, require console yes/no approval with hashes, refuse if bot position open."""
+        if _has_open_bot_position():
+            return {
+                "status": "position_open",
+                "message": "Cannot update while a bot position is open. Close the bot position first.",
+            }
+
+        if update_fn is not None:
+            staged_or_result = update_fn(origin)
+            if staged_or_result.get("status") != "ready":
+                if staged_or_result.get("status") == "updated":
+                    bot.stop("Bot stopped for bridge update and restart.")
+
+                    def _do_restart_legacy() -> None:
+                        time.sleep(0.5)
+                        if restart_fn is not None:
+                            restart_fn()
+                        else:
+                            script = str(Path(__file__).resolve())
+                            os.execv(sys.executable, [sys.executable, script, *sys.argv[1:]])
+
+                    threading.Thread(target=_do_restart_legacy, name="mt5-bridge-restart", daemon=True).start()
+                return staged_or_result
+            staged = staged_or_result
+        else:
+            staged = stage_self_update(origin, fetch_fn=update_fetch_fn)
+            if staged.get("status") != "ready":
+                return staged
+
+        old_hash = staged["oldHash"]
+        new_hash = staged["hash"]
+        if update_prompt_fn is not None:
+            answer = update_prompt_fn(old_hash, new_hash)
+        else:
+            print(
+                f"\nBridge update requested from {origin}\n"
+                f"Old SHA-256: {old_hash}\n"
+                f"New SHA-256: {new_hash}\n"
+                f"Apply this update and restart? [y/N] ",
+                end="", flush=True,
+            )
+            try:
+                answer = sys.stdin.readline()
+            except Exception:
+                answer = ""
+
+        if not isinstance(answer, str) or answer.strip().lower() != "y":
+            return {"status": "update_denied", "message": "Bridge update was denied in the bridge window."}
+
+        if _has_open_bot_position():
+            return {
+                "status": "position_open",
+                "message": "Update aborted: a bot position opened while waiting for approval.",
+            }
+
+        result = apply_staged_update(staged)
         if result.get("status") == "updated":
             bot.stop("Bot stopped for bridge update and restart.")
 
@@ -1845,6 +2041,8 @@ def create_bridge(
         clean_login = login.strip()
         clean_server = server.strip()
         now = now_fn()
+        if news_provider is None:
+            news_refresher.maybe_refresh(now)
         today = utc_date_str(now)
         key = _account_key(clean_server, clean_login)
 
@@ -1863,7 +2061,7 @@ def create_bridge(
                 now=now,
                 bot_snapshot=bot.snapshot(),
                 news_provider=news_provider,
-                news_path=news_path,
+                news_path=resolved_news_path,
             )
 
         with terminal_lock:

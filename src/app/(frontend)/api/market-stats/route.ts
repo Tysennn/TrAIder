@@ -1,5 +1,6 @@
 import config from '@payload-config'
 import { getPayload } from 'payload'
+import { requireAdmin } from '@/lib/api-auth'
 import { readMarketStats } from '@/lib/forex-server'
 import { isOneOf, scopePairs, scopeTimeframes, statCategories } from '@/lib/knowledge'
 
@@ -16,6 +17,9 @@ export async function GET() {
 
 export async function POST(request: Request) {
   try {
+    const auth = await requireAdmin(request)
+    if (auth instanceof Response) return auth
+    const { payload } = auth
     const body = await request.json() as Record<string, unknown>
     const title = typeof body.title === 'string' ? body.title.trim().slice(0, 160) : ''
     const metricValue = typeof body.metricValue === 'string' ? body.metricValue.trim().slice(0, 160) : ''
@@ -35,7 +39,6 @@ export async function POST(request: Request) {
       dataPoints = body.dataPoints as JsonValue
     }
 
-    const payload = await getPayload({ config })
     const doc = await payload.create({
       collection: 'market-stats',
       data: {
@@ -58,12 +61,14 @@ export async function POST(request: Request) {
 
 export async function PATCH(request: Request) {
   try {
+    const auth = await requireAdmin(request)
+    if (auth instanceof Response) return auth
+    const { payload } = auth
     const body = await request.json() as Record<string, unknown>
     const id = body.id
     if ((typeof id !== 'string' && typeof id !== 'number') || typeof body.active !== 'boolean') {
       return Response.json({ error: 'Valid id and active status are required.' }, { status: 400, headers })
     }
-    const payload = await getPayload({ config })
     await payload.update({ collection: 'market-stats', id, data: { active: body.active } })
     return Response.json({ ok: true }, { headers })
   } catch {
@@ -73,9 +78,11 @@ export async function PATCH(request: Request) {
 
 export async function DELETE(request: Request) {
   try {
+    const auth = await requireAdmin(request)
+    if (auth instanceof Response) return auth
+    const { payload } = auth
     const id = new URL(request.url).searchParams.get('id')
     if (!id) return Response.json({ error: 'Missing id parameter.' }, { status: 400, headers })
-    const payload = await getPayload({ config })
     await payload.delete({ collection: 'market-stats', id })
     return Response.json({ ok: true }, { headers })
   } catch {

@@ -387,13 +387,14 @@ class FakeMt5:
     TRADE_RETCODE_DONE = 10009
     TRADE_RETCODE_PLACED = 10008
     TIMEFRAME_M15 = 15
+    TIMEFRAME_H1 = 16385
     TIMEFRAME_H4 = 16388
 
     def __init__(self, *, trade_mode=0, equity=10000.0, balance=10000.0,
                  bid=1.10000, ask=1.10010, stops_level=10, freeze_level=0,
                  tick_value=1.0, tick_size=0.00001, volume_min=0.01, volume_max=100.0,
                  volume_step=0.01, positions=None, deals=None,
-                 rates=None, check_retcode=0, send_retcode=10009, send_comment="ok",
+                 rates=None, h4_rates=None, h1_rates=None, check_retcode=0, send_retcode=10009, send_comment="ok",
                  trade_allowed=True):
         self.trade_mode = trade_mode
         self.equity = equity
@@ -410,6 +411,8 @@ class FakeMt5:
         self.positions = list(positions or [])
         self.deals = list(deals or [])
         self.rates = make_rates() if rates is None else rates
+        self.h4_rates = h4_rates
+        self.h1_rates = h1_rates
         self.check_retcode = check_retcode
         self.send_retcode = send_retcode
         self.send_comment = send_comment
@@ -462,7 +465,11 @@ class FakeMt5:
     def symbol_info_tick(self, _name):
         return Row(bid=self.bid, ask=self.ask)
 
-    def copy_rates_from_pos(self, *_):
+    def copy_rates_from_pos(self, _symbol, timeframe=None, *_):
+        if timeframe == self.TIMEFRAME_H4 and self.h4_rates is not None:
+            return self.h4_rates
+        if timeframe == self.TIMEFRAME_H1 and self.h1_rates is not None:
+            return self.h1_rates
         return self.rates
 
     def positions_get(self, ticket=None):
@@ -706,27 +713,49 @@ class DemoTradingTests(unittest.TestCase):
         self.assertIn("Opened", events)
 
 
-def make_h4_breakout_rates(direction: str, count: int = 240, end_time: int = 1_736_316_000):
-    """Build >= 220 closed H4 candles triggering EMA 50/200 trend + ADX >= 25 + 20-bar breakout."""
+def make_h4_trend_rates(direction: str, count: int = 230, end_time: int = 1_736_316_000):
+    """Build >= 205 closed H4 candles establishing EMA 50 > EMA 200 (Buy) or < (Sell)."""
     step_s = 4 * 3600
     start_time = end_time - (count - 1) * step_s
     bars = []
-    if direction == "Buy":
-        for i in range(count - 1):
+    for i in range(count):
+        if direction == "Buy":
             open_p = 1.05000 + i * 0.00025
             close_p = open_p + 0.00020
-            bars.append({"time": start_time + i * step_s, "open": open_p, "high": close_p + 0.00010, "low": open_p - 0.00010, "close": close_p, "tick_volume": 500})
-        last_open = bars[-1]["close"]
-        last_close = last_open + 0.00500
-        bars.append({"time": end_time, "open": last_open, "high": last_close + 0.00010, "low": last_open - 0.00010, "close": last_close, "tick_volume": 800})
-    else:
-        for i in range(count - 1):
+        else:
             open_p = 1.15000 - i * 0.00025
             close_p = open_p - 0.00020
-            bars.append({"time": start_time + i * step_s, "open": open_p, "high": open_p + 0.00010, "low": close_p - 0.00010, "close": close_p, "tick_volume": 500})
-        last_open = bars[-1]["close"]
-        last_close = last_open - 0.00500
-        bars.append({"time": end_time, "open": last_open, "high": last_open + 0.00010, "low": last_close - 0.00010, "close": last_close, "tick_volume": 800})
+        bars.append({
+            "time": start_time + i * step_s,
+            "open": open_p,
+            "high": max(open_p, close_p) + 0.00010,
+            "low": min(open_p, close_p) - 0.00010,
+            "close": close_p,
+            "tick_volume": 500,
+        })
+    return bars
+
+
+def make_h1_breakout_rates(direction: str, count: int = 35, end_time: int = 1_736_326_800):
+    """Build >= 25 closed H1 candles whose final bar breaks the previous 20-bar high/low and opposite 10-bar low/high."""
+    step_s = 3600
+    start_time = end_time - (count - 1) * step_s
+    bars = []
+    for i in range(count - 1):
+        open_p = 1.10000
+        close_p = 1.10010 if i % 2 == 0 else 1.09990
+        bars.append({
+            "time": start_time + i * step_s,
+            "open": open_p,
+            "high": 1.10040,
+            "low": 1.09960,
+            "close": close_p,
+            "tick_volume": 200,
+        })
+    if direction == "Buy":
+        bars.append({"time": end_time, "open": 1.10010, "high": 1.10160, "low": 1.10000, "close": 1.10150, "tick_volume": 400})
+    else:
+        bars.append({"time": end_time, "open": 1.09990, "high": 1.10000, "low": 1.09840, "close": 1.09850, "tick_volume": 400})
     return bars
 
 
@@ -738,9 +767,10 @@ class DemoBotTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.store = Path(self.tmp.name) / "paired.json"
         self.demo_state = Path(self.tmp.name) / "demo-state.json"
-        # Wednesday 2025-01-08 06:00:00Z open -> closes 10:00:00Z
-        self.latest_candle = 1_736_316_000
-        self.now = float(self.latest_candle + 4 * 3600 + 60)  # 10:01 UTC (fresh, in session)
+        # Wednesday 2025-01-08 09:00:00Z open H1 bar -> closes 10:00:00Z
+        self.latest_h1 = 1_736_326_800
+        self.latest_h4 = 1_736_316_000
+        self.now = float(self.latest_h1 + 3600 + 60)  # 10:01 UTC (fresh, in session)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -760,7 +790,10 @@ class DemoBotTests(unittest.TestCase):
         )
 
     def test_bot_starts_stopped_even_after_restart(self):
-        mt5 = FakeMt5(rates=make_h4_breakout_rates("Buy", end_time=self.latest_candle))
+        mt5 = FakeMt5(
+            h4_rates=make_h4_trend_rates("Buy", end_time=self.latest_h4),
+            h1_rates=make_h1_breakout_rates("Buy", end_time=self.latest_h1),
+        )
         app1 = self.make_bridge(mt5)
         self.assertFalse(app1._bot.snapshot()["running"])
         start_res = call_mcp_tool(app1, "start_demo_bot", {"login": self.LOGIN, "server": self.SERVER})
@@ -772,11 +805,12 @@ class DemoBotTests(unittest.TestCase):
         app2 = self.make_bridge(mt5)
         self.assertFalse(app2._bot.snapshot()["running"])
 
-    def test_h4_breakout_buy_entry_and_acts_once_per_candle(self):
-        rates = make_h4_breakout_rates("Buy", end_time=self.latest_candle)
-        sig = bridge["_evaluate_h4_trend_breakout"](rates)
+    def test_h4_h1_breakout_buy_entry_and_acts_once_per_candle(self):
+        h4_rates = make_h4_trend_rates("Buy", end_time=self.latest_h4)
+        h1_rates = make_h1_breakout_rates("Buy", end_time=self.latest_h1)
+        sig = bridge["evaluate_h4_h1_trend_breakout"](h4_rates, h1_rates)
         self.assertEqual(sig["entry"], "Buy")
-        mt5 = FakeMt5(rates=rates)
+        mt5 = FakeMt5(h4_rates=h4_rates, h1_rates=h1_rates)
         app = self.make_bridge(mt5)
         bot = app._bot
         bot._running = True
@@ -792,17 +826,38 @@ class DemoBotTests(unittest.TestCase):
         self.assertLess(req["sl"], req["price"])
         self.assertGreater(req["tp"], req["price"])
 
-        # Stepping again on the same closed candle does not open a second order.
+        # Stepping again on the same closed H1 candle does not open a second order.
         bot.step()
         self.assertEqual(len(mt5.send_calls), 1)
 
+    def test_live_bot_and_backtest_give_identical_signals(self):
+        backtest_mod = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts" / "backtest_trend_breakout.py"))
+        for direction in ("Buy", "Sell"):
+            h4 = make_h4_trend_rates(direction, end_time=self.latest_h4)
+            h1 = make_h1_breakout_rates(direction, end_time=self.latest_h1)
+            live_sig = bridge["evaluate_h4_h1_trend_breakout"](h4, h1)
+
+            fast = backtest_mod["compute_ema"]([b["close"] for b in h4], bridge["H4_EMA_FAST"])[-1]
+            slow = backtest_mod["compute_ema"]([b["close"] for b in h4], bridge["H4_EMA_SLOW"])[-1]
+            bt_sig = backtest_mod["evaluate_trend_breakout_signal"](
+                h4_fast=fast,
+                h4_slow=slow,
+                h1_close=h1[-1]["close"],
+                prev_20_high=max(b["high"] for b in h1[-21:-1]),
+                prev_20_low=min(b["low"] for b in h1[-21:-1]),
+                prev_10_high=max(b["high"] for b in h1[-11:-1]),
+                prev_10_low=min(b["low"] for b in h1[-11:-1]),
+            )
+            self.assertEqual(live_sig, bt_sig)
+
     def test_10bar_exit_closes_bot_position_even_when_blocked_and_ignores_foreign(self):
-        rates = make_h4_breakout_rates("Sell", end_time=self.latest_candle)
-        sig = bridge["_evaluate_h4_trend_breakout"](rates)
+        h4_rates = make_h4_trend_rates("Sell", end_time=self.latest_h4)
+        h1_rates = make_h1_breakout_rates("Sell", end_time=self.latest_h1)
+        sig = bridge["evaluate_h4_h1_trend_breakout"](h4_rates, h1_rates)
         self.assertTrue(sig["exitLong"])
         bot_buy = Row(ticket=2001, symbol="EURUSDm", type=0, volume=0.01, magic=bridge["BOT_MAGIC"])
         foreign_buy = Row(ticket=3001, symbol="EURUSDm", type=0, volume=0.05, magic=424242)
-        mt5 = FakeMt5(rates=rates, positions=[bot_buy, foreign_buy])
+        mt5 = FakeMt5(h4_rates=h4_rates, h1_rates=h1_rates, positions=[bot_buy, foreign_buy])
         app = self.make_bridge(mt5)
 
         # Block new orders: bot must STILL close its own position on 10-bar exit, NOT touch foreign, and NOT open Sell.
@@ -820,9 +875,10 @@ class DemoBotTests(unittest.TestCase):
         self.assertIn("Skipped", events)
 
     def test_failed_close_logs_error_and_retries_next_tick(self):
-        rates = make_h4_breakout_rates("Sell", end_time=self.latest_candle)
+        h4_rates = make_h4_trend_rates("Sell", end_time=self.latest_h4)
+        h1_rates = make_h1_breakout_rates("Sell", end_time=self.latest_h1)
         bot_buy = Row(ticket=4001, symbol="EURUSDm", type=0, volume=0.01, magic=bridge["BOT_MAGIC"])
-        mt5 = FakeMt5(rates=rates, positions=[bot_buy], send_retcode=10021, send_comment="no quotes")
+        mt5 = FakeMt5(h4_rates=h4_rates, h1_rates=h1_rates, positions=[bot_buy], send_retcode=10021, send_comment="no quotes")
         app = self.make_bridge(mt5)
         bot = app._bot
         bot._running = True
@@ -867,9 +923,10 @@ class DemoBotTests(unittest.TestCase):
         self.assertEqual(mt5.send_calls[0].get("position"), 5001)
 
     def test_stale_data_and_algo_trading_off_do_not_trade(self):
-        # Stale H4 candle data (> 2 H4 bars after close).
-        stale_rates = make_h4_breakout_rates("Buy", end_time=self.latest_candle - 10 * 3600)
-        mt5_stale = FakeMt5(rates=stale_rates)
+        # Stale H1 candle data (> 2 H1 bars after close).
+        h4_rates = make_h4_trend_rates("Buy", end_time=self.latest_h4)
+        stale_h1 = make_h1_breakout_rates("Buy", end_time=self.latest_h1 - 4 * 3600)
+        mt5_stale = FakeMt5(h4_rates=h4_rates, h1_rates=stale_h1)
         app_stale = self.make_bridge(mt5_stale)
         bot_stale = app_stale._bot
         bot_stale._running = True
@@ -880,8 +937,8 @@ class DemoBotTests(unittest.TestCase):
         self.assertIn("Stale", bot_stale.snapshot()["activityLog"][0]["reason"])
 
         # Algo Trading turned off in MT5 terminal.
-        fresh_rates = make_h4_breakout_rates("Buy", end_time=self.latest_candle)
-        mt5_off = FakeMt5(rates=fresh_rates, trade_allowed=False)
+        fresh_h1 = make_h1_breakout_rates("Buy", end_time=self.latest_h1)
+        mt5_off = FakeMt5(h4_rates=h4_rates, h1_rates=fresh_h1, trade_allowed=False)
         app_off = self.make_bridge(mt5_off)
         bot_off = app_off._bot
         bot_off._running = True
@@ -890,6 +947,47 @@ class DemoBotTests(unittest.TestCase):
         bot_off.step()
         self.assertEqual(mt5_off.send_calls, [])
         self.assertIn("Algo Trading", bot_off.snapshot()["activityLog"][0]["reason"])
+
+
+class NewsCalendarTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.news_path = Path(self.tmp.name) / "news-calendar.json"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_converts_ff_calendar_and_rate_limits_to_once_per_hour(self):
+        feed_bytes = json.dumps([
+            {"title": "Non-Farm Employment Change", "country": "USD", "date": "2025-01-10T08:30:00-05:00", "impact": "High"},
+            {"title": "ECB Press Conference", "country": "EUR", "date": "2025-01-09T13:45:00Z", "impact": "high"},
+        ]).encode("utf-8")
+        fetches = 0
+
+        def fake_fetch(url):
+            nonlocal fetches
+            fetches += 1
+            self.assertEqual(url, bridge["NEWS_FEED_URL"])
+            return feed_bytes
+
+        refresher = bridge["_NewsCalendarRefresher"](self.news_path, fetch_fn=fake_fetch)
+        t0 = 1_736_330_400.0
+        self.assertTrue(refresher.maybe_refresh(t0))
+        self.assertFalse(refresher.maybe_refresh(t0 + 600))
+        self.assertEqual(fetches, 1)
+
+        saved = json.loads(self.news_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["updatedAt"], int(t0))
+        self.assertEqual(len(saved["events"]), 2)
+        self.assertEqual(saved["events"][0]["currency"], "USD")
+        self.assertEqual(saved["events"][0]["impact"], "high")
+        self.assertEqual(saved["events"][0]["time"], 1_736_515_800)
+        self.assertEqual(saved["events"][1]["currency"], "EUR")
+        self.assertEqual(saved["events"][1]["time"], 1_736_430_300)
+
+        # After 1 hour, it fetches again.
+        self.assertTrue(refresher.maybe_refresh(t0 + 3601))
+        self.assertEqual(fetches, 2)
 
 
 class BridgeUpdateTests(unittest.TestCase):
@@ -909,14 +1007,14 @@ class BridgeUpdateTests(unittest.TestCase):
         self.assertEqual(self.target.read_bytes(), self.original)
 
     def test_updates_atomically_and_saves_backup(self):
-        newer = b'BRIDGE_VERSION = "2.1.0"\ndef create_bridge():\n    return "new"\n'
+        newer = b'BRIDGE_VERSION = "2.2.0"\ndef create_bridge():\n    return "new"\n'
         res = bridge["perform_self_update"](ORIGIN, self.target, fetch_fn=lambda _url: newer)
         self.assertEqual(res["status"], "updated")
         self.assertEqual(self.target.read_bytes(), newer)
         self.assertEqual(self.target.with_suffix(".py.bak").read_bytes(), self.original)
 
     def test_rejects_bad_syntax_and_insecure_origin(self):
-        bad_syntax = b'BRIDGE_VERSION = "2.1.0"\ndef create_bridge(\n'
+        bad_syntax = b'BRIDGE_VERSION = "2.2.0"\ndef create_bridge(\n'
         res_bad = bridge["perform_self_update"](ORIGIN, self.target, fetch_fn=lambda _url: bad_syntax)
         self.assertEqual(res_bad["status"], "error")
         self.assertEqual(self.target.read_bytes(), self.original)
@@ -924,29 +1022,57 @@ class BridgeUpdateTests(unittest.TestCase):
         res_http = bridge["perform_self_update"]("http://evil.example", self.target, fetch_fn=lambda _url: self.original)
         self.assertEqual(res_http["status"], "error")
 
-    def test_get_bridge_info_and_update_tool_stop_bot_and_restart(self):
+    def test_update_requires_approval_shows_hashes_and_refuses_open_bot_position(self):
         restarted = threading.Event()
-        mt5 = FakeMt5()
+        newer = b'BRIDGE_VERSION = "2.2.0"\ndef create_bridge():\n    return "new"\n'
         store = Path(self.tmp.name) / "paired.json"
         demo_state = Path(self.tmp.name) / "demo-state.json"
-        app = bridge["create_bridge"](
-            mt5,
-            ORIGIN,
-            allow_demo_trading=True,
-            store_path=store,
-            demo_state_path=demo_state,
-            update_fn=lambda _orig: {"status": "updated", "hash": "abc123", "message": "Updated."},
+
+        # 1) Refuses while a bot position is open.
+        bot_pos = Row(ticket=999, symbol="EURUSDm", type=0, volume=0.01, magic=bridge["BOT_MAGIC"])
+        mt5_open = FakeMt5(positions=[bot_pos])
+        app_open = bridge["create_bridge"](
+            mt5_open, ORIGIN, allow_demo_trading=True, store_path=store, demo_state_path=demo_state,
+            update_fn=lambda _orig: bridge["stage_self_update"](ORIGIN, self.target, fetch_fn=lambda _u: newer),
+            update_prompt_fn=lambda _old, _new: "y",
             restart_fn=restarted.set,
         )
-        info = call_mcp_tool(app, "get_bridge_info", {})
+        res_open = call_mcp_tool(app_open, "update_bridge", {})
+        self.assertEqual(res_open["status"], "position_open")
+        self.assertEqual(self.target.read_bytes(), self.original)
+
+        # 2) Shows old & new hashes and denies on "n".
+        seen_hashes = []
+        mt5_flat = FakeMt5()
+        app_deny = bridge["create_bridge"](
+            mt5_flat, ORIGIN, allow_demo_trading=True, store_path=store, demo_state_path=demo_state,
+            update_fn=lambda _orig: bridge["stage_self_update"](ORIGIN, self.target, fetch_fn=lambda _u: newer),
+            update_prompt_fn=lambda old_h, new_h: (seen_hashes.append((old_h, new_h)) or "n"),
+            restart_fn=restarted.set,
+        )
+        res_deny = call_mcp_tool(app_deny, "update_bridge", {})
+        self.assertEqual(res_deny["status"], "update_denied")
+        self.assertEqual(len(seen_hashes), 1)
+        self.assertNotEqual(seen_hashes[0][0], seen_hashes[0][1])
+        self.assertEqual(self.target.read_bytes(), self.original)
+
+        # 3) Explicit "y" applies update, stops bot, and schedules restart.
+        app_ok = bridge["create_bridge"](
+            mt5_flat, ORIGIN, allow_demo_trading=True, store_path=store, demo_state_path=demo_state,
+            update_fn=lambda _orig: bridge["stage_self_update"](ORIGIN, self.target, fetch_fn=lambda _u: newer),
+            update_prompt_fn=lambda _old, _new: "y",
+            restart_fn=restarted.set,
+        )
+        info = call_mcp_tool(app_ok, "get_bridge_info", {})
         self.assertEqual(info["version"], bridge["BRIDGE_VERSION"])
         self.assertTrue(info["autoUpdate"])
         self.assertEqual(len(info["hash"]), 64)
 
-        app._bot._running = True
-        res = call_mcp_tool(app, "update_bridge", {})
-        self.assertEqual(res["status"], "updated")
-        self.assertFalse(app._bot.snapshot()["running"])
+        app_ok._bot._running = True
+        res_ok = call_mcp_tool(app_ok, "update_bridge", {})
+        self.assertEqual(res_ok["status"], "updated")
+        self.assertFalse(app_ok._bot.snapshot()["running"])
+        self.assertEqual(self.target.read_bytes(), newer)
         self.assertTrue(restarted.wait(timeout=2.0))
 
 

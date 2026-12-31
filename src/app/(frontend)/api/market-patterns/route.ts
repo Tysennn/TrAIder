@@ -1,5 +1,6 @@
 import config from '@payload-config'
 import { getPayload } from 'payload'
+import { requireAdmin } from '@/lib/api-auth'
 import { readMarketPatterns } from '@/lib/forex-server'
 import { isOneOf, patternBiases, patternTypes, scopeTimeframes } from '@/lib/knowledge'
 
@@ -16,6 +17,9 @@ export async function GET() {
 
 export async function POST(request: Request) {
   try {
+    const auth = await requireAdmin(request)
+    if (auth instanceof Response) return auth
+    const { payload } = auth
     const body = await request.json() as Record<string, unknown>
     const name = typeof body.name === 'string' ? body.name.trim().slice(0, 160) : ''
     const howToRead = typeof body.howToRead === 'string' ? body.howToRead.trim().slice(0, 3000) : ''
@@ -26,7 +30,6 @@ export async function POST(request: Request) {
     const confidenceWeight = Number.isFinite(rawWeight) ? Math.max(0, Math.min(100, Math.round(rawWeight))) : 70
     const pairs = typeof body.pairs === 'string' && body.pairs.trim() ? body.pairs.trim().slice(0, 160) : 'ALL'
 
-    const payload = await getPayload({ config })
     const doc = await payload.create({
       collection: 'market-patterns',
       data: {
@@ -50,12 +53,14 @@ export async function POST(request: Request) {
 
 export async function PATCH(request: Request) {
   try {
+    const auth = await requireAdmin(request)
+    if (auth instanceof Response) return auth
+    const { payload } = auth
     const body = await request.json() as Record<string, unknown>
     const id = body.id
     if ((typeof id !== 'string' && typeof id !== 'number') || typeof body.active !== 'boolean') {
       return Response.json({ error: 'Valid id and active status are required.' }, { status: 400, headers })
     }
-    const payload = await getPayload({ config })
     await payload.update({ collection: 'market-patterns', id, data: { active: body.active } })
     return Response.json({ ok: true }, { headers })
   } catch {
@@ -65,9 +70,11 @@ export async function PATCH(request: Request) {
 
 export async function DELETE(request: Request) {
   try {
+    const auth = await requireAdmin(request)
+    if (auth instanceof Response) return auth
+    const { payload } = auth
     const id = new URL(request.url).searchParams.get('id')
     if (!id) return Response.json({ error: 'Missing id parameter.' }, { status: 400, headers })
-    const payload = await getPayload({ config })
     await payload.delete({ collection: 'market-patterns', id })
     return Response.json({ ok: true }, { headers })
   } catch {

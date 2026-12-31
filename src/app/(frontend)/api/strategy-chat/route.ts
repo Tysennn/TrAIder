@@ -1,5 +1,4 @@
-import config from '@payload-config'
-import { getPayload } from 'payload'
+import { requireLogin } from '@/lib/api-auth'
 import { readMarketPatterns, readMarketStats, readTradingStrategies } from '@/lib/forex-server'
 import {
   isOneOf,
@@ -167,6 +166,9 @@ async function callOpenAI(
 
 export async function POST(request: Request) {
   try {
+    const auth = await requireLogin(request)
+    if (auth instanceof Response) return auth
+    const { payload } = auth
     const body = await request.json() as { messages?: unknown; pair?: unknown; timeframe?: unknown }
     const messages = Array.isArray(body.messages)
       ? body.messages
@@ -183,7 +185,6 @@ export async function POST(request: Request) {
     const pair = isOneOf(scopePairs, body.pair) ? body.pair : 'EUR/USD'
     const timeframe = isOneOf(scopeTimeframes, body.timeframe) ? body.timeframe : '1H'
 
-    const payload = await getPayload({ config })
     const [stats, patterns, strategies] = await Promise.all([
       readMarketStats(payload, true),
       readMarketPatterns(payload, true),

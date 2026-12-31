@@ -8,36 +8,40 @@ from __future__ import annotations
 
 import argparse
 import math
+import runpy
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 import MetaTrader5 as mt5
 
+_bridge = runpy.run_path(str(Path(__file__).resolve().parents[1] / "public" / "mt5-bridge.py"))
+evaluate_trend_breakout_signal = _bridge["evaluate_trend_breakout_signal"]
 
-H1_SECONDS = 3600
-H4_SECONDS = 4 * 3600
+H1_SECONDS = _bridge["H1_SECONDS"]
+H4_SECONDS = _bridge["H4_SECONDS"]
 
-# Fixed strategy parameters (never tuned on the newest 30% holdout).
-H4_EMA_FAST = 50
-H4_EMA_SLOW = 200
-H1_ENTRY_LOOKBACK = 20
-H1_EXIT_LOOKBACK = 10
-H1_ATR_PERIOD = 14
-SL_ATR_MULT = 1.5
-TP_R_MULT = 2.0
-SESSION_START_HOUR = 8   # inclusive UTC
-SESSION_END_HOUR = 17    # exclusive UTC (entries 08:00..16:59 UTC)
-WEEKEND_CLOSE_HOUR = 20  # Friday >= 20:00 UTC
+# Fixed strategy parameters shared with public/mt5-bridge.py.
+H4_EMA_FAST = _bridge["H4_EMA_FAST"]
+H4_EMA_SLOW = _bridge["H4_EMA_SLOW"]
+H1_ENTRY_LOOKBACK = _bridge["H1_ENTRY_LOOKBACK"]
+H1_EXIT_LOOKBACK = _bridge["H1_EXIT_LOOKBACK"]
+H1_ATR_PERIOD = _bridge["ATR_PERIOD"]
+SL_ATR_MULT = _bridge["ATR_SL_MULTIPLIER"]
+TP_R_MULT = _bridge["SL_TP_RR"]
+SESSION_START_HOUR = _bridge["SESSION_START_HOUR"]
+SESSION_END_HOUR = _bridge["SESSION_END_HOUR"]
+WEEKEND_CLOSE_HOUR = _bridge["WEEKEND_CLOSE_HOUR"]
 
-# Fixed risk rules.
-RISK_PER_TRADE_PCT = 0.01
-MAX_LOT = 0.10
-MAX_OPEN_POSITIONS = 1
-MAX_TRADES_PER_DAY = 2
-MAX_SPREAD_POINTS = 20
-MAX_DAILY_LOSS_PCT = 0.03
-MAX_PEAK_DRAWDOWN_PCT = 0.10
+# Fixed risk rules shared with public/mt5-bridge.py.
+RISK_PER_TRADE_PCT = _bridge["MAX_RISK_PER_TRADE_PCT"]
+MAX_LOT = _bridge["MAX_LOT_SIZE"]
+MAX_OPEN_POSITIONS = _bridge["MAX_OPEN_POSITIONS"]
+MAX_TRADES_PER_DAY = _bridge["MAX_TRADES_PER_DAY"]
+MAX_SPREAD_POINTS = _bridge["MAX_SPREAD_POINTS"]
+MAX_DAILY_LOSS_PCT = _bridge["MAX_DAILY_LOSS_PCT"]
+MAX_PEAK_DRAWDOWN_PCT = _bridge["MAX_PEAK_DRAWDOWN_PCT"]
 
 
 def compute_ema(values: list[float], period: int) -> list[float]:
@@ -352,9 +356,25 @@ def run_segment(
         while h4_ptr + 1 < h4_count and (h4_bars[h4_ptr + 1]["time"] + H4_SECONDS) <= h1_close_time:
             h4_ptr += 1
 
-        # Evaluate signals at close of bar i (to execute on bar i + 1).
+        # Evaluate signals at close of bar i (to execute on bar i + 1) using shared bridge rules.
         if i + 1 >= end_idx:
             continue
+
+        prev_10_high = max(h1_bars[j]["high"] for j in range(i - H1_EXIT_LOOKBACK, i))
+        prev_10_low = min(h1_bars[j]["low"] for j in range(i - H1_EXIT_LOOKBACK, i))
+        prev_20_high = max(h1_bars[j]["high"] for j in range(i - H1_ENTRY_LOOKBACK, i))
+        prev_20_low = min(h1_bars[j]["low"] for j in range(i - H1_ENTRY_LOOKBACK, i))
+        fast = h4_ema_fast[h4_ptr] if h4_ptr >= H4_EMA_SLOW else math.nan
+        slow = h4_ema_slow[h4_ptr] if h4_ptr >= H4_EMA_SLOW else math.nan
+        sig = evaluate_trend_breakout_signal(
+            h4_fast=fast,
+            h4_slow=slow,
+            h1_close=bar["close"],
+            prev_20_high=prev_20_high,
+            prev_20_low=prev_20_low,
+            prev_10_high=prev_10_high,
+            prev_10_low=prev_10_low,
+        )
 
         # Weekend close rule: Friday >= 20:00 UTC.
         is_weekend_close = (bar_dt.weekday() == 4 and bar_dt.hour >= WEEKEND_CLOSE_HOUR)
@@ -362,11 +382,9 @@ def run_segment(
             if is_weekend_close:
                 pending_exit_reason = "Weekend"
                 continue
-            prev_10_high = max(h1_bars[j]["high"] for j in range(i - H1_EXIT_LOOKBACK, i))
-            prev_10_low = min(h1_bars[j]["low"] for j in range(i - H1_EXIT_LOOKBACK, i))
-            if open_pos["side"] == "Buy" and bar["close"] < prev_10_low:
+            if open_pos["side"] == "Buy" and sig["exitLong"]:
                 pending_exit_reason = "Exit10Low"
-            elif open_pos["side"] == "Sell" and bar["close"] > prev_10_high:
+            elif open_pos["side"] == "Sell" and sig["exitShort"]:
                 pending_exit_reason = "Exit10High"
             continue
 
@@ -375,27 +393,14 @@ def run_segment(
             continue
         if not (SESSION_START_HOUR <= bar_dt.hour < SESSION_END_HOUR):
             continue
-        if h4_ptr < H4_EMA_SLOW:
-            continue
-        fast = h4_ema_fast[h4_ptr]
-        slow = h4_ema_slow[h4_ptr]
         atr = h1_atr[i]
-        if not (math.isfinite(fast) and math.isfinite(slow) and math.isfinite(atr) and atr > 0):
+        if not (math.isfinite(atr) and atr > 0):
             continue
 
-        prev_20_high = max(h1_bars[j]["high"] for j in range(i - H1_ENTRY_LOOKBACK, i))
-        prev_20_low = min(h1_bars[j]["low"] for j in range(i - H1_ENTRY_LOOKBACK, i))
-
-        signal_side: str | None = None
-        if fast > slow and bar["close"] > prev_20_high:
-            signal_side = "Buy"
-        elif fast < slow and bar["close"] < prev_20_low:
-            signal_side = "Sell"
-
-        if signal_side is not None:
+        if sig["entry"] is not None:
             sl_dist = atr * SL_ATR_MULT
             tp_dist = sl_dist * TP_R_MULT
-            pending_entry = {"side": signal_side, "sl_dist": sl_dist, "tp_dist": tp_dist}
+            pending_entry = {"side": sig["entry"], "sl_dist": sl_dist, "tp_dist": tp_dist}
 
     # Mark any open position at end of segment at final close so equity is complete.
     if open_pos is not None:

@@ -1,5 +1,7 @@
-import type { CollectionConfig } from 'payload'
+import type { Access, CollectionConfig } from 'payload'
 import { scopePairs, scopeTimeframes, statCategories } from '../lib/knowledge'
+
+const isAdmin: Access = ({ req }) => req.user?.collection === 'admins'
 
 export const MarketStats: CollectionConfig = {
   slug: 'market-stats',
@@ -11,9 +13,9 @@ export const MarketStats: CollectionConfig = {
   defaultSort: '-updatedAt',
   access: {
     read: () => true,
-    create: () => true,
-    update: () => true,
-    delete: () => true,
+    create: isAdmin,
+    update: isAdmin,
+    delete: isAdmin,
   },
   fields: [
     { name: 'title', type: 'text', required: true, maxLength: 160 },
