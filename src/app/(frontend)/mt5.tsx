@@ -4,6 +4,9 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import type { Pair, Period } from '@/lib/forex'
 
 const endpoint = 'http://127.0.0.1:8765/mcp'
+const pairEndpoint = 'http://127.0.0.1:8765/pair'
+const tokenStorageKey = 'traider.mt5.bridgeToken'
+const pairTimeoutMs = 70000
 const warnings: Record<string, string> = {
   invalid_login: 'Enter the numeric MT5 login shown in your Exness Personal Area.',
   invalid_server: 'Enter the exact Exness MT5 server shown in your Personal Area.',
@@ -17,29 +20,92 @@ const warnings: Record<string, string> = {
 
 export type Mt5Money = { value: number; digits: number; currency: string }
 type Verified = { status: 'verified'; server: string; company: string; loginTail: string; mode: 'demo' | 'real'; equity?: Mt5Money; balance?: Mt5Money }
-type Connection = { state: 'idle' | 'checking' | 'connected' | 'warning'; account?: Verified; message?: string }
-type Credentials = { login: string; server: string; code: string }
+type Connection = { state: 'idle' | 'pairing' | 'checking' | 'connected' | 'warning'; account?: Verified; message?: string; pairingNumber?: string }
+type Credentials = { login: string; server: string }
 export type Mt5Candle = { time: number; open: number; high: number; low: number; close: number; volume: number }
 export type Mt5Market = { symbol: string; digits: number; candles: Mt5Candle[]; bidAsk?: { bid: number; ask: number } | null }
 export type Mt5Performance = { currency: string; digits: number; earned: number; highest: number | null; wins: number; closed: number }
 type Mt5Overview = { market: Mt5Market | null; performance: Mt5Performance | null }
 const unavailable = 'The local bridge could not be reached. Open Pipline in its own browser tab on the MT5 PC, confirm the website origin, and allow local network access if prompted.'
 
+class UnauthorizedError extends Error {
+  constructor() {
+    super('This browser is no longer paired with the bridge. Approve it in the bridge window and try again.')
+    this.name = 'UnauthorizedError'
+  }
+}
+
+function readStoredToken(): string | null {
+  try {
+    const value = window.localStorage.getItem(tokenStorageKey)
+    return value && value.length > 0 ? value : null
+  } catch {
+    return null
+  }
+}
+
+function writeStoredToken(token: string) {
+  try {
+    window.localStorage.setItem(tokenStorageKey, token)
+  } catch {
+    // Keep working in memory when storage is unavailable.
+  }
+}
+
+function removeStoredToken() {
+  try {
+    window.localStorage.removeItem(tokenStorageKey)
+  } catch {
+    // Ignore storage removal errors.
+  }
+}
+
+function generatePairingNumber(): string {
+  const value = new Uint32Array(1)
+  crypto.getRandomValues(value)
+  return String(value[0] % 10000).padStart(4, '0')
+}
+
+async function requestPairing(number: string, signal: AbortSignal): Promise<string> {
+  let response: Response
+  try {
+    response = await fetch(pairEndpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ number }),
+      cache: 'no-store', credentials: 'omit', redirect: 'error', signal,
+    })
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'TimeoutError') {
+      throw new Error('Pairing timed out. Start again and approve the number in the bridge window.')
+    }
+    throw new Error(unavailable)
+  }
+  if (response.status === 403) throw new Error('Pairing was denied in the bridge window. Try again when ready to approve.')
+  if (response.status === 408) throw new Error('Pairing request expired in the bridge window. Try again.')
+  if (response.status === 409) throw new Error('Another pairing request is already waiting in the bridge window. Finish or wait for it to expire, then try again.')
+  if (response.status === 429) throw new Error('Too many pairing requests. Wait a few seconds and try again.')
+  if (!response.ok) throw new Error('The MT5 bridge did not accept the pairing request. Restart the bridge with the correct website origin and try again.')
+  const data = await response.json() as { token?: unknown }
+  if (typeof data.token !== 'string' || !data.token) throw new Error('The MT5 bridge did not return a valid pairing token.')
+  return data.token
+}
+
 type Rpc = { result?: unknown; error?: unknown }
-async function rpc(method: string, params: object, code: string, signal: AbortSignal, protocol?: string) {
+async function rpc(method: string, params: object, token: string, signal: AbortSignal, protocol?: string) {
   const notification = method.startsWith('notifications/')
   let response: Response
   try {
     response = await fetch(endpoint, {
       method: 'POST',
-      headers: { Accept: 'application/json, text/event-stream', 'Content-Type': 'application/json', Authorization: `Bearer ${code}`, ...(protocol ? { 'MCP-Protocol-Version': protocol } : {}) },
+      headers: { Accept: 'application/json, text/event-stream', 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, ...(protocol ? { 'MCP-Protocol-Version': protocol } : {}) },
       body: JSON.stringify({ jsonrpc: '2.0', ...(!notification ? { id: 1 } : {}), method, params }),
       cache: 'no-store', credentials: 'omit', redirect: 'error', signal,
     })
   } catch {
     throw new Error(unavailable)
   }
-  if (response.status === 401) throw new Error('The bridge rejected the pairing code. Copy the current code from the bridge window and try again.')
+  if (response.status === 401) throw new UnauthorizedError()
   if (!response.ok) throw new Error('The MT5 bridge did not accept the MCP request. Restart the bridge with the correct website origin and try again.')
   if (notification) return
   const data = await response.json() as Rpc
@@ -47,8 +113,8 @@ async function rpc(method: string, params: object, code: string, signal: AbortSi
   return data.result
 }
 
-async function callTool(name: string, args: object, code: string, signal: AbortSignal, protocol: string) {
-  const result = await rpc('tools/call', { name, arguments: args }, code, signal, protocol) as {
+async function callTool(name: string, args: object, token: string, signal: AbortSignal, protocol: string) {
+  const result = await rpc('tools/call', { name, arguments: args }, token, signal, protocol) as {
     isError?: boolean; structuredContent?: unknown; content?: { type: string; text?: string }[]
   }
   if (result.isError) throw new Error('The MT5 bridge could not complete this request. Make sure you are running the latest bridge download.')
@@ -71,9 +137,20 @@ function verified(value: unknown): value is Verified {
 
 export function useMt5Connection() {
   const [connection, setConnection] = useState<Connection>({ state: 'idle' })
+  const [paired, setPaired] = useState(false)
+  const tokenRef = useRef<string | null>(null)
   const controller = useRef<AbortController | null>(null)
-  const session = useRef<(Credentials & { protocol: string; signal: AbortSignal }) | null>(null)
+  const session = useRef<(Credentials & { token: string; protocol: string; signal: AbortSignal }) | null>(null)
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+
+  useEffect(() => {
+    const stored = readStoredToken()
+    if (stored) {
+      tokenRef.current = stored
+      setPaired(true)
+    }
+  }, [])
+
   function stop() {
     controller.current?.abort()
     controller.current = null
@@ -82,47 +159,111 @@ export function useMt5Connection() {
   }
   useEffect(() => stop, [])
 
-  async function connect({ login, server, code }: Credentials) {
-    stop()
-    const active = new AbortController()
-    controller.current = active
+  function saveToken(token: string) {
+    tokenRef.current = token
+    writeStoredToken(token)
+    setPaired(true)
+  }
+
+  function clearToken() {
+    tokenRef.current = null
+    removeStoredToken()
+    setPaired(false)
+  }
+
+  async function pairAndConnect(creds: Credentials, active: AbortController) {
+    const pairingNumber = generatePairingNumber()
+    setConnection({ state: 'pairing', pairingNumber })
+    const pairSignal = AbortSignal.any([active.signal, AbortSignal.timeout(pairTimeoutMs)])
+    const newToken = await requestPairing(pairingNumber, pairSignal)
+    if (active.signal.aborted) return
+    saveToken(newToken)
+    await establish(creds, newToken, active, false)
+  }
+
+  async function establish({ login, server }: Credentials, token: string, active: AbortController, allowPairOnUnauthorized: boolean) {
     setConnection({ state: 'checking' })
     const requestSignal = () => AbortSignal.any([active.signal, AbortSignal.timeout(12000)])
     try {
-      const init = await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'Pipline Terminal', version: '1.0.0' } }, code, requestSignal()) as { protocolVersion?: string; capabilities?: { tools?: object } }
+      const init = await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'Pipline Terminal', version: '1.0.0' } }, token, requestSignal()) as { protocolVersion?: string; capabilities?: { tools?: object } }
       const protocol = init.protocolVersion ?? ''
       if (!/^\d{4}-\d{2}-\d{2}$/.test(protocol) || !init.capabilities?.tools) throw new Error('The bridge did not advertise MCP account tools.')
-      await rpc('notifications/initialized', {}, code, requestSignal(), protocol)
+      await rpc('notifications/initialized', {}, token, requestSignal(), protocol)
 
       async function check() {
         try {
-          const account = await callTool('verify_mt5_account', { login, server }, code, requestSignal(), protocol)
+          const account = await callTool('verify_mt5_account', { login, server }, token, requestSignal(), protocol)
           if (active.signal.aborted) return
           if (!verified(account) || account.loginTail !== login.slice(-4) || account.server.toLowerCase() !== server.toLowerCase()) {
             const status = account && typeof account === 'object' && 'status' in account ? account.status : null
             throw new Error(typeof status === 'string' && Object.hasOwn(warnings, status) ? warnings[status] : 'MT5 could not verify this login and server.')
           }
-          session.current = { login, server, code, protocol, signal: active.signal }
+          session.current = { login, server, token, protocol, signal: active.signal }
           setConnection({ state: 'connected', account })
           timer.current = setTimeout(() => void check(), 10000)
         } catch (error) {
-          if (!active.signal.aborted) {
-            stop()
-            setConnection({ state: 'warning', message: error instanceof SyntaxError ? 'The bridge returned an unreadable account response.' : error instanceof Error ? error.message : unavailable })
+          if (active.signal.aborted) return
+          if (error instanceof UnauthorizedError) {
+            clearToken()
+            if (allowPairOnUnauthorized) {
+              await pairAndConnect({ login, server }, active)
+              return
+            }
           }
+          stop()
+          setConnection({ state: 'warning', message: error instanceof SyntaxError ? 'The bridge returned an unreadable account response.' : error instanceof Error ? error.message : unavailable })
         }
       }
       await check()
     } catch (error) {
-      if (!active.signal.aborted) setConnection({ state: 'warning', message: error instanceof Error ? error.message : unavailable })
+      if (active.signal.aborted) return
+      if (error instanceof UnauthorizedError) {
+        clearToken()
+        if (allowPairOnUnauthorized) {
+          await pairAndConnect({ login, server }, active)
+          return
+        }
+      }
+      throw error
+    }
+  }
+
+  async function connect({ login, server }: Credentials) {
+    stop()
+    const active = new AbortController()
+    controller.current = active
+    try {
+      const token = tokenRef.current ?? readStoredToken()
+      if (token) {
+        tokenRef.current = token
+        setPaired(true)
+        await establish({ login, server }, token, active, true)
+      } else {
+        await pairAndConnect({ login, server }, active)
+      }
+    } catch (error) {
+      if (!active.signal.aborted) {
+        stop()
+        setConnection({ state: 'warning', message: error instanceof Error ? error.message : unavailable })
+      }
     }
   }
 
   const readOverview = useCallback(async (pair: Pair, period: Period, signal: AbortSignal): Promise<Mt5Overview> => {
     const active = session.current
     if (!active) throw new Error('Connect your MT5 account to load market data.')
-    const { login, server, code, protocol } = active
-    const result: unknown = await callTool('get_mt5_overview', { login, server, pair, period }, code, AbortSignal.any([signal, active.signal, AbortSignal.timeout(18000)]), protocol)
+    const { login, server, token, protocol } = active
+    let result: unknown
+    try {
+      result = await callTool('get_mt5_overview', { login, server, pair, period }, token, AbortSignal.any([signal, active.signal, AbortSignal.timeout(18000)]), protocol)
+    } catch (error) {
+      if (error instanceof UnauthorizedError) {
+        clearToken()
+        stop()
+        setConnection({ state: 'warning', message: error.message })
+      }
+      throw error
+    }
     if (!verified(result) || result.loginTail !== login.slice(-4) || result.server.toLowerCase() !== server.toLowerCase()) {
       throw new Error('MT5 could not verify the account for this overview. Check the connector and try again.')
     }
@@ -142,7 +283,14 @@ export function useMt5Connection() {
     return { market, performance }
   }, [])
 
-  return { connection, connect, readOverview, disconnect: () => { stop(); setConnection({ state: 'idle' }) } }
+  return {
+    connection,
+    paired,
+    connect,
+    readOverview,
+    disconnect: () => { stop(); setConnection({ state: 'idle' }) },
+    forgetBrowser: () => { stop(); clearToken(); setConnection({ state: 'idle' }) },
+  }
 }
 
 export function useMt5Overview(connected: boolean, pair: Pair, period: Period, read: ReturnType<typeof useMt5Connection>['readOverview']) {
@@ -186,20 +334,19 @@ export function Mt5ConnectedCard({ account, openSetup }: { account: Verified; op
   </section>
 }
 
-export function Mt5Setup({ connection, connect, disconnect }: Omit<ReturnType<typeof useMt5Connection>, 'readOverview'>) {
+export function Mt5Setup({ connection, paired, connect, disconnect, forgetBrowser }: Omit<ReturnType<typeof useMt5Connection>, 'readOverview'>) {
   const [origin, setOrigin] = useState('')
   const [login, setLogin] = useState('')
   const [server, setServer] = useState('')
-  const [code, setCode] = useState('')
   const [copyStatus, setCopyStatus] = useState('')
   useEffect(() => { setOrigin(window.location.origin) }, [])
   const command = `py mt5-bridge.py --origin "${origin}"`
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    void connect({ login: login.trim(), server: server.trim(), code: code.trim() })
-    setCode('')
+    void connect({ login: login.trim(), server: server.trim() })
   }
-  const busy = connection.state === 'checking'
+  const pairing = connection.state === 'pairing'
+  const busy = pairing || connection.state === 'checking'
 
   return <>
     {connection.account && <Mt5ConnectedCard account={connection.account}/>}
@@ -215,12 +362,17 @@ export function Mt5Setup({ connection, connect, disconnect }: Omit<ReturnType<ty
           <fieldset disabled={busy || connection.state === 'connected'} className="grid gap-4 disabled:opacity-80">
             <label className="text-sm font-semibold">MT5 login<input value={login} onChange={(e) => setLogin(e.target.value)} className={input} inputMode="numeric" autoComplete="off" pattern="[1-9][0-9]{0,18}" maxLength={19} placeholder="Trading account number" required/></label>
             <label className="text-sm font-semibold">Exness MT5 server<input value={server} onChange={(e) => setServer(e.target.value)} className={input} autoComplete="off" maxLength={64} placeholder="Exact server from Exness" required/></label>
-            <label className="text-sm font-semibold">Local bridge pairing code<input value={code} onChange={(e) => setCode(e.target.value)} className={`${input} font-mono`} type="password" autoComplete="off" minLength={32} maxLength={32} placeholder="Copy from the bridge window" required/></label>
           </fieldset>
+          {pairing && connection.pairingNumber && <div role="status" className="rounded-lg border border-violet/35 bg-[#241d34] p-4 text-center">
+            <p className="text-sm font-semibold text-violet">Approve in the bridge window</p>
+            <p className="mt-2 font-mono text-3xl font-bold tracking-[0.25em] text-ink">{connection.pairingNumber}</p>
+            <p className="mt-2 text-sm text-muted">Check that this 4-digit number and website origin match, then type <span className="font-mono text-ink">y</span> and press Enter.</p>
+          </div>}
           {connection.message && <p role="alert" className="rounded-lg border border-amber/30 bg-[#32281f] p-3 text-sm leading-relaxed text-amber">{connection.message}</p>}
           <div className="flex flex-wrap gap-2">
-            {connection.state !== 'connected' && <button type="submit" disabled={busy} className="min-h-11 rounded-lg bg-[#bc9aff] px-4 text-sm font-bold text-[#201137] hover:bg-[#ceb5ff] disabled:cursor-wait">{busy ? 'Verifying with MT5…' : 'Verify and connect'}</button>}
+            {connection.state !== 'connected' && <button type="submit" disabled={busy} className="min-h-11 rounded-lg bg-[#bc9aff] px-4 text-sm font-bold text-[#201137] hover:bg-[#ceb5ff] disabled:cursor-wait">{pairing ? 'Waiting for approval…' : busy ? 'Verifying with MT5…' : 'Verify and connect'}</button>}
             {(busy || connection.state === 'connected') && <button type="button" onClick={disconnect} className={button}>{busy ? 'Cancel' : 'Disconnect'}</button>}
+            {paired && !busy && <button type="button" onClick={forgetBrowser} className={button}>Forget this browser</button>}
           </div>
         </form>
       </section>
@@ -233,9 +385,9 @@ export function Mt5Setup({ connection, connect, disconnect }: Omit<ReturnType<ty
             <button type="button" className={`${button} mt-2`} onClick={async () => { try { await navigator.clipboard.writeText(command); setCopyStatus('Launch command copied.') } catch { setCopyStatus('Select and copy the command above.') } }}>Copy launch command</button>
             <p className="mt-1" role="status">{copyStatus}</p>
           </li>
-          <li>Keep the bridge window open. Open Pipline in its own browser tab on the same PC as MT5, paste the pairing code, and allow local network access if prompted.</li>
+          <li>Keep the bridge window open. Click Verify and connect, confirm the 4-digit number and website origin in the bridge window, and approve this browser once. Allow local network access if prompted.</li>
         </ol>
-        <p className="mt-4 border-t border-line pt-4 text-sm leading-relaxed text-muted">Your MT5 password never enters Pipline. The verified connection is shown only in this tab and is removed if verification fails or you disconnect.</p>
+        <p className="mt-4 border-t border-line pt-4 text-sm leading-relaxed text-muted">Your MT5 password never enters Pipline. Disconnecting keeps this browser paired for 30 days; use Forget this browser or run the bridge with <code className="font-mono text-ink">--reset</code> to revoke access.</p>
       </section>
     </div>
   </>
