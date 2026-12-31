@@ -41,6 +41,18 @@ export type DemoDealLogEntry = {
 export type DemoEarnings = {
   closedAccount: number; closedBot: number; openTotal: number; currency: string; digits: number
 }
+export type DemoBotActivityEntry = {
+  id: number; time: number; event: string; reason: string; level: 'info' | 'warn' | 'error'
+  side?: 'Buy' | 'Sell'; ticket?: number; candleTime?: number
+}
+export type DemoBotStatus = {
+  running: boolean
+  lastCandleTime: number | null
+  nextCandleTime: number | null
+  lastCheckedAt: number | null
+  lastError: string | null
+  activityLog: DemoBotActivityEntry[]
+}
 export type DemoTradingState = {
   tradingEnabled: boolean; blocked: boolean; symbol: string; lotSize: number; magic: number
   positions: DemoPosition[]; botOpenPositions: number; tradesToday: number
@@ -53,11 +65,12 @@ export type DemoTradingState = {
   earnings: DemoEarnings
   closedCandles: Mt5Candle[]
   decisionLog: DemoDealLogEntry[]
+  bot: DemoBotStatus
   equity?: Mt5Money
   balance?: Mt5Money
   mode: 'demo' | 'real'
 }
-export type DemoActionResult = { status: string; message?: string; retcode?: number; order?: number; deal?: number; ticket?: number; blocked?: boolean }
+export type DemoActionResult = { status: string; message?: string; retcode?: number; order?: number; deal?: number; ticket?: number; blocked?: boolean; running?: boolean }
 const unavailable = 'The local bridge could not be reached. Open Pipline in its own browser tab on the MT5 PC, confirm the website origin, and allow local network access if prompted.'
 
 class UnauthorizedError extends Error {
@@ -399,6 +412,7 @@ export function useMt5Connection() {
       earnings: raw.earnings,
       closedCandles: raw.closedCandles,
       decisionLog: raw.decisionLog,
+      bot: raw.bot ?? { running: false, lastCandleTime: null, nextCandleTime: null, lastCheckedAt: null, lastError: null, activityLog: [] },
       equity: raw.equity,
       balance: raw.balance,
       mode: raw.mode,
@@ -429,6 +443,22 @@ export function useMt5Connection() {
     return (result && typeof result === 'object' ? result : { status: 'unknown', message: 'Unexpected response.' }) as DemoActionResult
   }, [])
 
+  const startDemoBot = useCallback(async (): Promise<DemoActionResult> => {
+    const active = session.current
+    if (!active) throw new Error('Connect your MT5 account before starting the bot.')
+    const { login, server, token, protocol } = active
+    const result = await callTool('start_demo_bot', { login, server }, token, AbortSignal.any([active.signal, AbortSignal.timeout(12000)]), protocol)
+    return (result && typeof result === 'object' ? result : { status: 'unknown', message: 'Unexpected start response.' }) as DemoActionResult
+  }, [])
+
+  const stopDemoBot = useCallback(async (): Promise<DemoActionResult> => {
+    const active = session.current
+    if (!active) throw new Error('Connect your MT5 account before stopping the bot.')
+    const { login, server, token, protocol } = active
+    const result = await callTool('stop_demo_bot', { login, server }, token, AbortSignal.any([active.signal, AbortSignal.timeout(12000)]), protocol)
+    return (result && typeof result === 'object' ? result : { status: 'unknown', message: 'Unexpected stop response.' }) as DemoActionResult
+  }, [])
+
   return {
     connection,
     paired,
@@ -439,6 +469,8 @@ export function useMt5Connection() {
     placeDemoOrder,
     closeDemoPosition,
     setDemoOrdersBlocked,
+    startDemoBot,
+    stopDemoBot,
     disconnect: () => { stop(); setConnection({ state: 'idle' }) },
     forgetBrowser: () => {
       stop()
@@ -504,7 +536,7 @@ export function Mt5ConnectedCard({ account, openSetup }: { account: Verified; op
   </section>
 }
 
-export function Mt5Setup({ connection, paired, savedAccount, connect, disconnect, forgetBrowser }: Omit<ReturnType<typeof useMt5Connection>, 'readOverview' | 'readDemoState' | 'placeDemoOrder' | 'closeDemoPosition' | 'setDemoOrdersBlocked'>) {
+export function Mt5Setup({ connection, paired, savedAccount, connect, disconnect, forgetBrowser }: Omit<ReturnType<typeof useMt5Connection>, 'readOverview' | 'readDemoState' | 'placeDemoOrder' | 'closeDemoPosition' | 'setDemoOrdersBlocked' | 'startDemoBot' | 'stopDemoBot'>) {
   const [origin, setOrigin] = useState('')
   const [login, setLogin] = useState('')
   const [server, setServer] = useState('')

@@ -42,6 +42,14 @@ MAX_SPREAD_POINTS = 30
 ATR_PERIOD = 14
 ATR_SL_MULTIPLIER = 1.5
 SL_TP_RR = 2.0
+EMA_FAST_PERIOD = 9
+EMA_SLOW_PERIOD = 21
+BOT_CANDLE_COUNT = 120
+MIN_BOT_CANDLES = 100
+M15_SECONDS = 15 * 60
+MAX_CANDLE_STALE_SECONDS = 2 * M15_SECONDS
+BOT_POLL_SECONDS = 15.0
+MAX_BOT_LOG_ENTRIES = 100
 MAX_REQUEST_IDS = 200
 DEVIATION_POINTS = 20
 
@@ -642,6 +650,609 @@ def _check_and_send(mt5, request: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _compute_ema_series(values: list[float], period: int) -> list[float]:
+    if period <= 0 or len(values) < period:
+        return []
+    k = 2.0 / (period + 1.0)
+    ema = sum(values[:period]) / period
+    series = [ema]
+    for price in values[period:]:
+        ema = (price - ema) * k + ema
+        series.append(ema)
+    return series
+
+
+def _detect_ema_cross(rates, fast_period: int = EMA_FAST_PERIOD, slow_period: int = EMA_SLOW_PERIOD) -> str | None:
+    if rates is None or len(rates) < max(slow_period + 2, MIN_BOT_CANDLES):
+        return None
+    bars = sorted(rates, key=lambda bar: int(bar["time"]))
+    closes = [_safe_float(bar["close"], math.nan) for bar in bars]
+    if any(not math.isfinite(c) or c <= 0 for c in closes):
+        return None
+    fast = _compute_ema_series(closes, fast_period)
+    slow = _compute_ema_series(closes, slow_period)
+    if len(fast) < 2 or len(slow) < 2:
+        return None
+    prev_fast, curr_fast = fast[-2], fast[-1]
+    prev_slow, curr_slow = slow[-2], slow[-1]
+    if prev_fast <= prev_slow and curr_fast > curr_slow:
+        return "Buy"
+    if prev_fast >= prev_slow and curr_fast < curr_slow:
+        return "Sell"
+    return None
+
+
+def _execute_demo_order(
+    mt5,
+    account,
+    *,
+    clean_login: str,
+    clean_server: str,
+    side: str,
+    clean_req: str,
+    resolved_demo_state: Path,
+    demo_state_lock: Lock,
+    demo_symbol: str,
+    now: float,
+) -> dict[str, Any]:
+    # Hard refusal for real and contest accounts with no override.
+    if account.trade_mode != mt5.ACCOUNT_TRADE_MODE_DEMO:
+        return {"status": "demo_only", "message": "Orders are strictly allowed on MT5 DEMO accounts only."}
+
+    terminal = mt5.terminal_info()
+    if terminal is not None and getattr(terminal, "trade_allowed", True) is False:
+        return {"status": "algo_trading_off", "message": "Algo Trading is turned off in MetaTrader 5. Enable the Algo Trading button in MT5."}
+
+    equity = _safe_float(getattr(account, "equity", 0.0), 0.0)
+    if equity <= 0:
+        return {"status": "invalid_equity", "message": "MT5 did not report a positive account equity."}
+
+    today = utc_date_str(now)
+    key = _account_key(clean_server, clean_login)
+    with demo_state_lock:
+        all_state = load_demo_state(resolved_demo_state)
+        record = _get_account_state(all_state, key, today, equity)
+        if clean_req in record.get("requestIds", {}):
+            return {"status": "duplicate_request", "message": "Repeated request_id ignored."}
+        if record.get("blocked"):
+            return {"status": "orders_blocked", "message": "New orders are blocked in the bridge."}
+
+        start_equity = record.get("startEquity")
+        if isinstance(start_equity, (int, float)) and start_equity > 0:
+            loss_pct = (float(start_equity) - equity) / float(start_equity)
+            if loss_pct >= MAX_DAILY_LOSS_PCT:
+                return {"status": "daily_loss_limit", "message": "Daily 3% equity loss limit reached."}
+
+        open_positions = mt5.positions_get() or ()
+        bot_open = [p for p in open_positions if int(getattr(p, "magic", 0)) == BOT_MAGIC]
+        if len(bot_open) >= MAX_OPEN_POSITIONS:
+            return {"status": "position_limit", "message": "Maximum of 1 open bot position reached."}
+
+        today_dt = datetime.fromtimestamp(now, tz=timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+        end_dt = datetime.fromtimestamp(now, tz=timezone.utc) + timedelta(minutes=1)
+        deals = mt5.history_deals_get(today_dt, end_dt) or ()
+        trades_today = max(int(record.get("tradesToday", 0)), _count_bot_entries_today(deals, today_dt.timestamp()))
+        if trades_today >= MAX_TRADES_PER_DAY:
+            return {"status": "daily_trade_limit", "message": "Daily limit of 3 trades reached."}
+
+        info = _get_symbol_for_trading(mt5, demo_symbol)
+        if info is None:
+            return {"status": "symbol_unavailable", "message": f"Symbol {demo_symbol} is unavailable in MT5."}
+        tick = mt5.symbol_info_tick(demo_symbol)
+        if tick is None or not (math.isfinite(tick.bid) and math.isfinite(tick.ask) and 0 < tick.bid <= tick.ask):
+            return {"status": "quote_unavailable", "message": f"No valid bid/ask quote for {demo_symbol}."}
+
+        point = _safe_float(getattr(info, "point", 0.0))
+        digits = int(getattr(info, "digits", 5))
+        if point <= 0:
+            return {"status": "invalid_symbol", "message": f"Invalid point size for {demo_symbol}."}
+        spread_points = (tick.ask - tick.bid) / point
+        if spread_points > MAX_SPREAD_POINTS:
+            return {"status": "spread_too_wide", "message": f"Spread ({spread_points:.1f} pts) exceeds limit ({MAX_SPREAD_POINTS} pts)."}
+
+        rates = mt5.copy_rates_from_pos(demo_symbol, getattr(mt5, "TIMEFRAME_M15", 15), 1, ATR_PERIOD + 2)
+        atr = _compute_atr(rates, ATR_PERIOD)
+        if atr is None:
+            return {"status": "volatility_unavailable", "message": "Not enough closed candles to compute ATR stop-loss."}
+
+        stops_level = max(int(getattr(info, "trade_stops_level", 0) or 0), int(getattr(info, "trade_freeze_level", 0) or 0))
+        min_stop_dist = stops_level * point
+        sl_dist = max(atr * ATR_SL_MULTIPLIER, min_stop_dist)
+        tp_dist = max(sl_dist * SL_TP_RR, min_stop_dist)
+
+        tick_value = _safe_float(getattr(info, "trade_tick_value", 0.0))
+        tick_size = _safe_float(getattr(info, "trade_tick_size", point))
+        if tick_value <= 0 or tick_size <= 0:
+            return {"status": "invalid_symbol", "message": "Invalid symbol tick value for risk calculation."}
+        risk_at_stop = (sl_dist / tick_size) * tick_value * DEMO_LOT_SIZE
+        if risk_at_stop > equity * MAX_RISK_PER_TRADE_PCT:
+            return {"status": "risk_limit_exceeded", "message": f"Estimated risk at stop ({risk_at_stop:.2f}) exceeds 1% of equity."}
+
+        entry_price = float(tick.ask if side == "Buy" else tick.bid)
+        if side == "Buy":
+            sl_price = round(entry_price - sl_dist, digits)
+            tp_price = round(entry_price + tp_dist, digits)
+            order_type = getattr(mt5, "ORDER_TYPE_BUY", 0)
+        else:
+            sl_price = round(entry_price + sl_dist, digits)
+            tp_price = round(entry_price - tp_dist, digits)
+            order_type = getattr(mt5, "ORDER_TYPE_SELL", 1)
+
+        request = {
+            "action": getattr(mt5, "TRADE_ACTION_DEAL", 1),
+            "symbol": demo_symbol,
+            "volume": DEMO_LOT_SIZE,
+            "type": order_type,
+            "price": round(entry_price, digits),
+            "sl": sl_price,
+            "tp": tp_price,
+            "deviation": DEVIATION_POINTS,
+            "magic": BOT_MAGIC,
+            "comment": f"TrAIder:{clean_req[:16]}",
+            "type_time": getattr(mt5, "ORDER_TIME_GTC", 0),
+            "type_filling": _resolve_filling_mode(mt5, info),
+        }
+
+        # Record request_id before sending to prevent duplicate execution if interrupted.
+        _record_request_result(record, clean_req, {"status": "in_progress"})
+        save_demo_state(resolved_demo_state, all_state)
+
+        outcome = _check_and_send(mt5, request)
+        outcome["side"] = side
+        outcome["symbol"] = demo_symbol
+        outcome["sl"] = sl_price
+        outcome["tp"] = tp_price
+        outcome["volume"] = DEMO_LOT_SIZE
+        if outcome.get("status") == "ok":
+            record["tradesToday"] = trades_today + 1
+        _record_request_result(record, clean_req, outcome)
+        save_demo_state(resolved_demo_state, all_state)
+        return outcome
+
+
+def _execute_demo_close(
+    mt5,
+    account,
+    *,
+    clean_login: str,
+    clean_server: str,
+    ticket: int,
+    clean_req: str,
+    resolved_demo_state: Path,
+    demo_state_lock: Lock,
+    now: float,
+) -> dict[str, Any]:
+    if account.trade_mode != mt5.ACCOUNT_TRADE_MODE_DEMO:
+        return {"status": "demo_only", "message": "Orders are strictly allowed on MT5 DEMO accounts only."}
+
+    terminal = mt5.terminal_info()
+    if terminal is not None and getattr(terminal, "trade_allowed", True) is False:
+        return {"status": "algo_trading_off", "message": "Algo Trading is turned off in MetaTrader 5. Enable the Algo Trading button in MT5."}
+
+    equity = _safe_float(getattr(account, "equity", 0.0), 0.0)
+    today = utc_date_str(now)
+    key = _account_key(clean_server, clean_login)
+    with demo_state_lock:
+        all_state = load_demo_state(resolved_demo_state)
+        record = _get_account_state(all_state, key, today, equity if equity > 0 else None)
+        if clean_req in record.get("requestIds", {}):
+            return {"status": "duplicate_request", "message": "Repeated request_id ignored."}
+
+        positions = mt5.positions_get(ticket=ticket)
+        if not positions:
+            positions = [p for p in (mt5.positions_get() or ()) if int(p.ticket) == ticket]
+        if not positions:
+            return {"status": "position_not_found", "message": f"Open position {ticket} was not found."}
+        pos = positions[0]
+        if int(getattr(pos, "magic", 0)) != BOT_MAGIC:
+            return {"status": "unmanaged_position", "message": "Refused: this position was not opened by the TrAIder bot."}
+
+        info = _get_symbol_for_trading(mt5, pos.symbol)
+        if info is None:
+            return {"status": "symbol_unavailable", "message": f"Symbol {pos.symbol} is unavailable in MT5."}
+        tick = mt5.symbol_info_tick(pos.symbol)
+        if tick is None or not (math.isfinite(tick.bid) and math.isfinite(tick.ask) and 0 < tick.bid <= tick.ask):
+            return {"status": "quote_unavailable", "message": f"No valid bid/ask quote for {pos.symbol}."}
+
+        digits = int(getattr(info, "digits", 5))
+        is_buy = int(getattr(pos, "type", 0)) == 0
+        close_type = getattr(mt5, "ORDER_TYPE_SELL", 1) if is_buy else getattr(mt5, "ORDER_TYPE_BUY", 0)
+        close_price = float(tick.bid if is_buy else tick.ask)
+
+        request = {
+            "action": getattr(mt5, "TRADE_ACTION_DEAL", 1),
+            "position": int(pos.ticket),
+            "symbol": pos.symbol,
+            "volume": float(pos.volume),
+            "type": close_type,
+            "price": round(close_price, digits),
+            "deviation": DEVIATION_POINTS,
+            "magic": BOT_MAGIC,
+            "comment": f"TrAIderClose:{clean_req[:12]}",
+            "type_time": getattr(mt5, "ORDER_TIME_GTC", 0),
+            "type_filling": _resolve_filling_mode(mt5, info),
+        }
+
+        _record_request_result(record, clean_req, {"status": "in_progress"})
+        save_demo_state(resolved_demo_state, all_state)
+
+        outcome = _check_and_send(mt5, request)
+        outcome["ticket"] = int(pos.ticket)
+        _record_request_result(record, clean_req, outcome)
+        save_demo_state(resolved_demo_state, all_state)
+        return outcome
+
+
+class _DemoBot:
+    """In-bridge EMA 9/21 closed-candle M15 trading loop. Always starts Stopped."""
+
+    def __init__(
+        self,
+        mt5,
+        *,
+        terminal_lock: Lock,
+        demo_state_path: Path,
+        demo_state_lock: Lock,
+        allow_demo_trading: bool,
+        demo_symbol: str,
+        now_fn: Callable[[], float],
+        poll_seconds: float = BOT_POLL_SECONDS,
+    ):
+        self._mt5 = mt5
+        self._terminal_lock = terminal_lock
+        self._demo_state_path = demo_state_path
+        self._demo_state_lock = demo_state_lock
+        self._allow_demo_trading = allow_demo_trading
+        self._demo_symbol = demo_symbol
+        self._now_fn = now_fn
+        self._poll_seconds = poll_seconds
+
+        self._lock = Lock()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+        self._running = False
+        self._login: str | None = None
+        self._server: str | None = None
+        self._last_candle_time: int | None = None
+        self._acted_candle_time: int | None = None
+        self._last_stale_logged_candle: int | None = None
+        self._last_algo_off_logged_at: float | None = None
+        self._next_candle_time: int | None = None
+        self._last_checked_at: float | None = None
+        self._last_error: str | None = None
+        self._pending_close_ticket: int | None = None
+        self._pending_open_side: str | None = None
+        self._pending_close_candle_time: int | None = None
+        self._next_log_id = 1
+        self._log: list[dict[str, Any]] = []
+
+    def _append_log(
+        self,
+        event: str,
+        reason: str,
+        *,
+        level: str = "info",
+        side: str | None = None,
+        ticket: int | None = None,
+        candle_time: int | None = None,
+        at: float | None = None,
+    ) -> None:
+        ts = int(at if at is not None else self._now_fn())
+        with self._lock:
+            entry: dict[str, Any] = {
+                "id": self._next_log_id,
+                "time": ts,
+                "event": event,
+                "reason": reason,
+                "level": level,
+            }
+            if side is not None:
+                entry["side"] = side
+            if ticket is not None:
+                entry["ticket"] = ticket
+            if candle_time is not None:
+                entry["candleTime"] = candle_time
+            self._next_log_id += 1
+            self._log.insert(0, entry)
+            if len(self._log) > MAX_BOT_LOG_ENTRIES:
+                del self._log[MAX_BOT_LOG_ENTRIES:]
+
+    def snapshot(self) -> dict[str, Any]:
+        now = self._now_fn()
+        with self._lock:
+            next_candle = self._next_candle_time
+            if self._running and (next_candle is None or next_candle <= int(now)):
+                next_candle = ((int(now) // M15_SECONDS) + 1) * M15_SECONDS
+            return {
+                "running": self._running,
+                "lastCandleTime": self._last_candle_time,
+                "nextCandleTime": next_candle,
+                "lastCheckedAt": int(self._last_checked_at) if self._last_checked_at is not None else None,
+                "lastError": self._last_error,
+                "activityLog": list(self._log),
+            }
+
+    def start(self, login: str, server: str) -> dict[str, Any]:
+        if not self._allow_demo_trading:
+            return {"status": "trading_disabled", "message": "Restart the bridge with --allow-demo-trading to start the bot."}
+        now = self._now_fn()
+        with self._lock:
+            if self._running and self._login == login and self._server == server:
+                return {"status": "ok", "running": True, "message": "Bot is already running."}
+            self._running = True
+            self._login = login
+            self._server = server
+            self._last_error = None
+            self._next_candle_time = ((int(now) // M15_SECONDS) + 1) * M15_SECONDS
+            self._stop_event.clear()
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(target=self._loop, name="mt5-demo-bot", daemon=True)
+                self._thread.start()
+        self._append_log("Bot started", f"EMA 9/21 closed M15 bot started for {self._demo_symbol}.", at=now)
+        return {"status": "ok", "running": True, "message": "Bot started in the bridge."}
+
+    def stop(self, reason: str = "Stopped from the website.") -> dict[str, Any]:
+        now = self._now_fn()
+        with self._lock:
+            was_running = self._running
+            self._running = False
+            self._stop_event.set()
+            self._pending_close_ticket = None
+            self._pending_open_side = None
+            self._pending_close_candle_time = None
+        if was_running:
+            self._append_log("Bot stopped", reason, at=now)
+        return {"status": "ok", "running": False, "message": "Bot stopped."}
+
+    def _loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                self.step()
+            except Exception as exc:
+                msg = f"Unexpected bot error: {exc}"
+                with self._lock:
+                    self._last_error = msg
+                self._append_log("Error", msg, level="error")
+            self._stop_event.wait(self._poll_seconds)
+
+    def _attempt_open_after_cross(self, account, login: str, server: str, side: str, candle_time: int, now: float) -> None:
+        open_positions = self._mt5.positions_get() or ()
+        same_side = [
+            p for p in open_positions
+            if int(getattr(p, "magic", 0)) == BOT_MAGIC
+            and ("Buy" if int(getattr(p, "type", 0)) == 0 else "Sell") == side
+        ]
+        if same_side:
+            self._append_log(
+                "Skipped",
+                f"Bot already has an open {side} position (#{same_side[0].ticket}).",
+                side=side,
+                ticket=int(same_side[0].ticket),
+                candle_time=candle_time,
+                at=now,
+            )
+            return
+
+        req_id = f"bot-open-{candle_time}-{side}"
+        outcome = _execute_demo_order(
+            self._mt5,
+            account,
+            clean_login=login,
+            clean_server=server,
+            side=side,
+            clean_req=req_id,
+            resolved_demo_state=self._demo_state_path,
+            demo_state_lock=self._demo_state_lock,
+            demo_symbol=self._demo_symbol,
+            now=now,
+        )
+        status = outcome.get("status")
+        if status == "ok":
+            with self._lock:
+                self._last_error = None
+            self._append_log(
+                "Opened",
+                f"EMA 9/21 {side} cross on {self._demo_symbol} ({DEMO_LOT_SIZE:.2f} lot, SL {outcome.get('sl')}, TP {outcome.get('tp')}).",
+                side=side,
+                ticket=outcome.get("order") or None,
+                candle_time=candle_time,
+                at=now,
+            )
+        elif status == "duplicate_request":
+            return
+        elif status in ("orders_blocked", "daily_loss_limit", "daily_trade_limit", "position_limit", "spread_too_wide", "risk_limit_exceeded"):
+            self._append_log("Skipped", outcome.get("message", status), level="warn", side=side, candle_time=candle_time, at=now)
+        else:
+            msg = outcome.get("message", str(status))
+            with self._lock:
+                self._last_error = msg
+            self._append_log("Error", msg, level="error", side=side, candle_time=candle_time, at=now)
+
+    def _run_tick(self, account, login: str, server: str, now: float) -> None:
+        if account.trade_mode != self._mt5.ACCOUNT_TRADE_MODE_DEMO:
+            self.stop("Bot stopped: only MT5 DEMO accounts are allowed.")
+            return
+
+        with self._lock:
+            self._last_checked_at = now
+            self._next_candle_time = ((int(now) // M15_SECONDS) + 1) * M15_SECONDS
+            pending_ticket = self._pending_close_ticket
+            pending_open = self._pending_open_side
+            pending_candle = self._pending_close_candle_time
+
+        terminal = self._mt5.terminal_info()
+        if terminal is not None and getattr(terminal, "trade_allowed", True) is False:
+            msg = "Algo Trading is turned off in MetaTrader 5. Enable Algo Trading so the bot can trade."
+            with self._lock:
+                self._last_error = msg
+                should_log = (self._last_algo_off_logged_at is None or (now - self._last_algo_off_logged_at) >= 60.0)
+                if should_log:
+                    self._last_algo_off_logged_at = now
+            if should_log:
+                self._append_log("Error", msg, level="error", at=now)
+            return
+        with self._lock:
+            self._last_algo_off_logged_at = None
+
+        # Retry any failed close before processing new candles.
+        if pending_ticket is not None:
+            positions = self._mt5.positions_get() or ()
+            still_open = [p for p in positions if int(p.ticket) == pending_ticket and int(getattr(p, "magic", 0)) == BOT_MAGIC]
+            if not still_open:
+                with self._lock:
+                    self._pending_close_ticket = None
+                    self._pending_open_side = None
+                    self._pending_close_candle_time = None
+                self._append_log(
+                    "Info",
+                    f"Pending position #{pending_ticket} is no longer open; stopped retrying close.",
+                    ticket=pending_ticket,
+                    at=now,
+                )
+            else:
+                retry_req = f"bot-close-retry-{pending_ticket}-{int(now)}"
+                close_res = _execute_demo_close(
+                    self._mt5,
+                    account,
+                    clean_login=login,
+                    clean_server=server,
+                    ticket=pending_ticket,
+                    clean_req=retry_req,
+                    resolved_demo_state=self._demo_state_path,
+                    demo_state_lock=self._demo_state_lock,
+                    now=now,
+                )
+                if close_res.get("status") == "ok":
+                    with self._lock:
+                        self._pending_close_ticket = None
+                        self._pending_open_side = None
+                        self._pending_close_candle_time = None
+                        self._last_error = None
+                    self._append_log(
+                        "Closed",
+                        f"Retry succeeded closing position #{pending_ticket} after opposite EMA 9/21 cross.",
+                        ticket=pending_ticket,
+                        candle_time=pending_candle,
+                        at=now,
+                    )
+                    if pending_open in ("Buy", "Sell") and pending_candle is not None:
+                        self._attempt_open_after_cross(account, login, server, pending_open, pending_candle, now)
+                else:
+                    msg = close_res.get("message", "Close retry failed.")
+                    with self._lock:
+                        self._last_error = msg
+                    self._append_log(
+                        "Close failed",
+                        f"Retry failed for #{pending_ticket}: {msg}. Will retry.",
+                        level="error",
+                        ticket=pending_ticket,
+                        candle_time=pending_candle,
+                        at=now,
+                    )
+                    return
+
+        rates = self._mt5.copy_rates_from_pos(self._demo_symbol, getattr(self._mt5, "TIMEFRAME_M15", 15), 1, BOT_CANDLE_COUNT)
+        if rates is None or len(rates) < MIN_BOT_CANDLES:
+            msg = f"Insufficient closed M15 candles for {self._demo_symbol} (need at least {MIN_BOT_CANDLES})."
+            with self._lock:
+                self._last_error = msg
+            self._append_log("Skipped", msg, level="warn", at=now)
+            return
+
+        bars = sorted(rates, key=lambda b: int(b["time"]))
+        latest_time = int(bars[-1]["time"])
+        with self._lock:
+            self._last_candle_time = latest_time
+
+        # Refuse stale candle data (older than 2 M15 bars after candle close).
+        if (now - (latest_time + M15_SECONDS)) > MAX_CANDLE_STALE_SECONDS:
+            with self._lock:
+                already_logged = self._last_stale_logged_candle == latest_time
+                self._last_stale_logged_candle = latest_time
+                msg = "Stale M15 candle data; bot took no action."
+                self._last_error = msg
+            if not already_logged:
+                self._append_log("Skipped", msg, level="warn", candle_time=latest_time, at=now)
+            return
+
+        with self._lock:
+            if self._acted_candle_time == latest_time:
+                return
+            self._acted_candle_time = latest_time
+
+        cross_side = _detect_ema_cross(bars, EMA_FAST_PERIOD, EMA_SLOW_PERIOD)
+        if cross_side is None:
+            with self._lock:
+                self._last_error = None
+            self._append_log("Checked", f"Closed M15 candle checked — no EMA {EMA_FAST_PERIOD}/{EMA_SLOW_PERIOD} cross.", candle_time=latest_time, at=now)
+            return
+
+        # Close any opposite-side position owned by this bot regardless of block/daily limits.
+        open_positions = self._mt5.positions_get() or ()
+        opposite_positions = [
+            p for p in open_positions
+            if int(getattr(p, "magic", 0)) == BOT_MAGIC
+            and ("Buy" if int(getattr(p, "type", 0)) == 0 else "Sell") != cross_side
+        ]
+        for pos in opposite_positions:
+            ticket = int(pos.ticket)
+            close_req = f"bot-close-{latest_time}-{ticket}"
+            close_res = _execute_demo_close(
+                self._mt5,
+                account,
+                clean_login=login,
+                clean_server=server,
+                ticket=ticket,
+                clean_req=close_req,
+                resolved_demo_state=self._demo_state_path,
+                demo_state_lock=self._demo_state_lock,
+                now=now,
+            )
+            if close_res.get("status") != "ok":
+                msg = close_res.get("message", "Failed to close opposite position.")
+                with self._lock:
+                    self._pending_close_ticket = ticket
+                    self._pending_open_side = cross_side
+                    self._pending_close_candle_time = latest_time
+                    self._last_error = msg
+                self._append_log(
+                    "Close failed",
+                    f"Opposite EMA cross close failed for #{ticket}: {msg}. Will retry.",
+                    level="error",
+                    side=cross_side,
+                    ticket=ticket,
+                    candle_time=latest_time,
+                    at=now,
+                )
+                return
+            self._append_log(
+                "Closed",
+                f"Closed position #{ticket} on opposite EMA {EMA_FAST_PERIOD}/{EMA_SLOW_PERIOD} cross.",
+                side=cross_side,
+                ticket=ticket,
+                candle_time=latest_time,
+                at=now,
+            )
+
+        self._attempt_open_after_cross(account, login, server, cross_side, latest_time, now)
+
+    def step(self) -> None:
+        with self._lock:
+            if not self._running or not self._login or not self._server:
+                return
+            login = self._login
+            server = self._server
+        now = self._now_fn()
+        with self._terminal_lock:
+            res = verify_account(self._mt5, login, server, lambda account: (self._run_tick(account, login, server, now) or {}))
+        if res.get("status") != "verified":
+            msg = f"MT5 verification failed ({res.get('status')}); bot waiting."
+            with self._lock:
+                self._last_error = msg
+            self._append_log("Error", msg, level="error", at=now)
+
+
 def _read_demo_state_inner(
     mt5,
     account,
@@ -650,6 +1261,7 @@ def _read_demo_state_inner(
     allow_demo_trading: bool,
     demo_symbol: str,
     now: float,
+    bot_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     digits = account.currency_digits if 0 <= account.currency_digits <= 8 else 2
     end = datetime.fromtimestamp(now, tz=timezone.utc) + timedelta(minutes=1)
@@ -711,6 +1323,14 @@ def _read_demo_state_inner(
         "earnings": {**earnings, "currency": account.currency[:16], "digits": digits},
         "closedCandles": closed_candles,
         "decisionLog": decision_log,
+        "bot": bot_snapshot if bot_snapshot is not None else {
+            "running": False,
+            "lastCandleTime": None,
+            "nextCandleTime": None,
+            "lastCheckedAt": None,
+            "lastError": None,
+            "activityLog": [],
+        },
     }
 
 
@@ -752,6 +1372,15 @@ def create_bridge(
         ),
     )
     terminal_lock = Lock()
+    bot = _DemoBot(
+        mt5,
+        terminal_lock=terminal_lock,
+        demo_state_path=resolved_demo_state,
+        demo_state_lock=demo_state_lock,
+        allow_demo_trading=allow_demo_trading,
+        demo_symbol=demo_symbol,
+        now_fn=now_fn,
+    )
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False))
     def verify_mt5_account(login: str, server: str) -> dict[str, Any]:
@@ -790,6 +1419,7 @@ def create_bridge(
                 allow_demo_trading=allow_demo_trading,
                 demo_symbol=demo_symbol,
                 now=now,
+                bot_snapshot=bot.snapshot(),
             )
 
         with terminal_lock:
@@ -819,6 +1449,30 @@ def create_bridge(
             return verify_account(mt5, clean_login, clean_server, apply_block)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True))
+    def start_demo_bot(login: str, server: str) -> dict[str, Any]:
+        """Start the in-bridge EMA 9/21 M15 demo trading bot for a verified DEMO account."""
+        if not allow_demo_trading:
+            return {"status": "trading_disabled", "message": "Restart the bridge with --allow-demo-trading to start the bot."}
+        clean_login = login.strip()
+        clean_server = server.strip()
+
+        def verify_and_start(account):
+            if account.trade_mode != mt5.ACCOUNT_TRADE_MODE_DEMO:
+                return {"status": "demo_only", "message": "The bot runs only on MT5 DEMO accounts."}
+            return bot.start(clean_login, clean_server)
+
+        with terminal_lock:
+            return verify_account(mt5, clean_login, clean_server, verify_and_start)
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False))
+    def stop_demo_bot(login: str, server: str) -> dict[str, Any]:
+        """Stop the in-bridge EMA 9/21 M15 demo trading bot."""
+        clean_login = login.strip()
+        clean_server = server.strip()
+        with terminal_lock:
+            return verify_account(mt5, clean_login, clean_server, lambda _account: bot.stop())
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True))
     def place_demo_order(login: str, server: str, side: str, request_id: str) -> dict[str, Any]:
         """Place a fixed 0.01 lot market order on a verified MT5 DEMO account with ATR SL/TP."""
         if not allow_demo_trading:
@@ -832,120 +1486,21 @@ def create_bridge(
             return {"status": "invalid_side", "message": "Side must be Buy or Sell."}
 
         now = now_fn()
-        today = utc_date_str(now)
-        key = _account_key(clean_server, clean_login)
-
-        def execute(account):
-            # Hard refusal for real and contest accounts with no override.
-            if account.trade_mode != mt5.ACCOUNT_TRADE_MODE_DEMO:
-                return {"status": "demo_only", "message": "Orders are strictly allowed on MT5 DEMO accounts only."}
-
-            equity = _safe_float(getattr(account, "equity", 0.0), 0.0)
-            if equity <= 0:
-                return {"status": "invalid_equity", "message": "MT5 did not report a positive account equity."}
-
-            with demo_state_lock:
-                all_state = load_demo_state(resolved_demo_state)
-                record = _get_account_state(all_state, key, today, equity)
-                if clean_req in record.get("requestIds", {}):
-                    return {"status": "duplicate_request", "message": "Repeated request_id ignored."}
-                if record.get("blocked"):
-                    return {"status": "orders_blocked", "message": "New orders are blocked in the bridge."}
-
-                start_equity = record.get("startEquity")
-                if isinstance(start_equity, (int, float)) and start_equity > 0:
-                    loss_pct = (float(start_equity) - equity) / float(start_equity)
-                    if loss_pct >= MAX_DAILY_LOSS_PCT:
-                        return {"status": "daily_loss_limit", "message": "Daily 3% equity loss limit reached."}
-
-                open_positions = mt5.positions_get() or ()
-                bot_open = [p for p in open_positions if int(getattr(p, "magic", 0)) == BOT_MAGIC]
-                if len(bot_open) >= MAX_OPEN_POSITIONS:
-                    return {"status": "position_limit", "message": "Maximum of 1 open bot position reached."}
-
-                today_dt = datetime.fromtimestamp(now, tz=timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-                end_dt = datetime.fromtimestamp(now, tz=timezone.utc) + timedelta(minutes=1)
-                deals = mt5.history_deals_get(today_dt, end_dt) or ()
-                trades_today = max(int(record.get("tradesToday", 0)), _count_bot_entries_today(deals, today_dt.timestamp()))
-                if trades_today >= MAX_TRADES_PER_DAY:
-                    return {"status": "daily_trade_limit", "message": "Daily limit of 3 trades reached."}
-
-                info = _get_symbol_for_trading(mt5, demo_symbol)
-                if info is None:
-                    return {"status": "symbol_unavailable", "message": f"Symbol {demo_symbol} is unavailable in MT5."}
-                tick = mt5.symbol_info_tick(demo_symbol)
-                if tick is None or not (math.isfinite(tick.bid) and math.isfinite(tick.ask) and 0 < tick.bid <= tick.ask):
-                    return {"status": "quote_unavailable", "message": f"No valid bid/ask quote for {demo_symbol}."}
-
-                point = _safe_float(getattr(info, "point", 0.0))
-                digits = int(getattr(info, "digits", 5))
-                if point <= 0:
-                    return {"status": "invalid_symbol", "message": f"Invalid point size for {demo_symbol}."}
-                spread_points = (tick.ask - tick.bid) / point
-                if spread_points > MAX_SPREAD_POINTS:
-                    return {"status": "spread_too_wide", "message": f"Spread ({spread_points:.1f} pts) exceeds limit ({MAX_SPREAD_POINTS} pts)."}
-
-                rates = mt5.copy_rates_from_pos(demo_symbol, getattr(mt5, "TIMEFRAME_M15", 15), 1, ATR_PERIOD + 2)
-                atr = _compute_atr(rates, ATR_PERIOD)
-                if atr is None:
-                    return {"status": "volatility_unavailable", "message": "Not enough closed candles to compute ATR stop-loss."}
-
-                stops_level = max(int(getattr(info, "trade_stops_level", 0) or 0), int(getattr(info, "trade_freeze_level", 0) or 0))
-                min_stop_dist = stops_level * point
-                sl_dist = max(atr * ATR_SL_MULTIPLIER, min_stop_dist)
-                tp_dist = max(sl_dist * SL_TP_RR, min_stop_dist)
-
-                tick_value = _safe_float(getattr(info, "trade_tick_value", 0.0))
-                tick_size = _safe_float(getattr(info, "trade_tick_size", point))
-                if tick_value <= 0 or tick_size <= 0:
-                    return {"status": "invalid_symbol", "message": "Invalid symbol tick value for risk calculation."}
-                risk_at_stop = (sl_dist / tick_size) * tick_value * DEMO_LOT_SIZE
-                if risk_at_stop > equity * MAX_RISK_PER_TRADE_PCT:
-                    return {"status": "risk_limit_exceeded", "message": f"Estimated risk at stop ({risk_at_stop:.2f}) exceeds 1% of equity."}
-
-                entry_price = float(tick.ask if side == "Buy" else tick.bid)
-                if side == "Buy":
-                    sl_price = round(entry_price - sl_dist, digits)
-                    tp_price = round(entry_price + tp_dist, digits)
-                    order_type = getattr(mt5, "ORDER_TYPE_BUY", 0)
-                else:
-                    sl_price = round(entry_price + sl_dist, digits)
-                    tp_price = round(entry_price - tp_dist, digits)
-                    order_type = getattr(mt5, "ORDER_TYPE_SELL", 1)
-
-                request = {
-                    "action": getattr(mt5, "TRADE_ACTION_DEAL", 1),
-                    "symbol": demo_symbol,
-                    "volume": DEMO_LOT_SIZE,
-                    "type": order_type,
-                    "price": round(entry_price, digits),
-                    "sl": sl_price,
-                    "tp": tp_price,
-                    "deviation": DEVIATION_POINTS,
-                    "magic": BOT_MAGIC,
-                    "comment": f"TrAIder:{clean_req[:16]}",
-                    "type_time": getattr(mt5, "ORDER_TIME_GTC", 0),
-                    "type_filling": _resolve_filling_mode(mt5, info),
-                }
-
-                # Record request_id before sending to prevent duplicate execution if interrupted.
-                _record_request_result(record, clean_req, {"status": "in_progress"})
-                save_demo_state(resolved_demo_state, all_state)
-
-                outcome = _check_and_send(mt5, request)
-                outcome["side"] = side
-                outcome["symbol"] = demo_symbol
-                outcome["sl"] = sl_price
-                outcome["tp"] = tp_price
-                outcome["volume"] = DEMO_LOT_SIZE
-                if outcome.get("status") == "ok":
-                    record["tradesToday"] = trades_today + 1
-                _record_request_result(record, clean_req, outcome)
-                save_demo_state(resolved_demo_state, all_state)
-                return outcome
-
         with terminal_lock:
-            return verify_account(mt5, clean_login, clean_server, execute)
+            return verify_account(
+                mt5, clean_login, clean_server,
+                lambda account: _execute_demo_order(
+                    mt5, account,
+                    clean_login=clean_login,
+                    clean_server=clean_server,
+                    side=side,
+                    clean_req=clean_req,
+                    resolved_demo_state=resolved_demo_state,
+                    demo_state_lock=demo_state_lock,
+                    demo_symbol=demo_symbol,
+                    now=now,
+                ),
+            )
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True))
     def close_demo_position(login: str, server: str, ticket: int, request_id: str) -> dict[str, Any]:
@@ -961,66 +1516,20 @@ def create_bridge(
             return {"status": "invalid_ticket", "message": "Position ticket must be a positive integer."}
 
         now = now_fn()
-        today = utc_date_str(now)
-        key = _account_key(clean_server, clean_login)
-
-        def execute_close(account):
-            if account.trade_mode != mt5.ACCOUNT_TRADE_MODE_DEMO:
-                return {"status": "demo_only", "message": "Orders are strictly allowed on MT5 DEMO accounts only."}
-
-            equity = _safe_float(getattr(account, "equity", 0.0), 0.0)
-            with demo_state_lock:
-                all_state = load_demo_state(resolved_demo_state)
-                record = _get_account_state(all_state, key, today, equity if equity > 0 else None)
-                if clean_req in record.get("requestIds", {}):
-                    return {"status": "duplicate_request", "message": "Repeated request_id ignored."}
-
-                positions = mt5.positions_get(ticket=ticket)
-                if not positions:
-                    positions = [p for p in (mt5.positions_get() or ()) if int(p.ticket) == ticket]
-                if not positions:
-                    return {"status": "position_not_found", "message": f"Open position {ticket} was not found."}
-                pos = positions[0]
-                if int(getattr(pos, "magic", 0)) != BOT_MAGIC:
-                    return {"status": "unmanaged_position", "message": "Refused: this position was not opened by the TrAIder bot."}
-
-                info = _get_symbol_for_trading(mt5, pos.symbol)
-                if info is None:
-                    return {"status": "symbol_unavailable", "message": f"Symbol {pos.symbol} is unavailable in MT5."}
-                tick = mt5.symbol_info_tick(pos.symbol)
-                if tick is None or not (math.isfinite(tick.bid) and math.isfinite(tick.ask) and 0 < tick.bid <= tick.ask):
-                    return {"status": "quote_unavailable", "message": f"No valid bid/ask quote for {pos.symbol}."}
-
-                digits = int(getattr(info, "digits", 5))
-                is_buy = int(getattr(pos, "type", 0)) == 0
-                close_type = getattr(mt5, "ORDER_TYPE_SELL", 1) if is_buy else getattr(mt5, "ORDER_TYPE_BUY", 0)
-                close_price = float(tick.bid if is_buy else tick.ask)
-
-                request = {
-                    "action": getattr(mt5, "TRADE_ACTION_DEAL", 1),
-                    "position": int(pos.ticket),
-                    "symbol": pos.symbol,
-                    "volume": float(pos.volume),
-                    "type": close_type,
-                    "price": round(close_price, digits),
-                    "deviation": DEVIATION_POINTS,
-                    "magic": BOT_MAGIC,
-                    "comment": f"TrAIderClose:{clean_req[:12]}",
-                    "type_time": getattr(mt5, "ORDER_TIME_GTC", 0),
-                    "type_filling": _resolve_filling_mode(mt5, info),
-                }
-
-                _record_request_result(record, clean_req, {"status": "in_progress"})
-                save_demo_state(resolved_demo_state, all_state)
-
-                outcome = _check_and_send(mt5, request)
-                outcome["ticket"] = int(pos.ticket)
-                _record_request_result(record, clean_req, outcome)
-                save_demo_state(resolved_demo_state, all_state)
-                return outcome
-
         with terminal_lock:
-            return verify_account(mt5, clean_login, clean_server, execute_close)
+            return verify_account(
+                mt5, clean_login, clean_server,
+                lambda account: _execute_demo_close(
+                    mt5, account,
+                    clean_login=clean_login,
+                    clean_server=clean_server,
+                    ticket=ticket,
+                    clean_req=clean_req,
+                    resolved_demo_state=resolved_demo_state,
+                    demo_state_lock=demo_state_lock,
+                    now=now,
+                ),
+            )
 
     app = mcp.streamable_http_app()
 
@@ -1179,6 +1688,7 @@ def create_bridge(
         await app(scope, receive, send_with_cors)
 
     guarded._mcp = mcp  # type: ignore[attr-defined]
+    guarded._bot = bot  # type: ignore[attr-defined]
     return guarded
 
 

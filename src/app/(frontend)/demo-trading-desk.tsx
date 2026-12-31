@@ -1,9 +1,8 @@
 'use client'
 
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import type { DemoActionResult, DemoTradingState, Mt5Money } from './mt5'
 
-type BotMode = 'Stopped' | 'Dry run' | 'Demo trading'
 type Side = 'Buy' | 'Sell'
 type PendingConfirm =
   | { kind: 'order'; side: Side }
@@ -26,9 +25,17 @@ function formatSignedMoney(value: number, currency: string, digits: number) {
   return `${value > 0 ? '+' : ''}${formatted} ${currency}`
 }
 
-function formatLogTime(unixSeconds: number) {
+function formatLogTime(unixSeconds: number | null | undefined) {
   if (!unixSeconds) return '—'
   return new Date(unixSeconds * 1000).toISOString().slice(11, 19)
+}
+
+function formatCountdown(nextCandleTime: number | null | undefined, nowMs: number): string {
+  if (!nextCandleTime) return '—'
+  const remaining = Math.max(0, Math.floor(nextCandleTime - nowMs / 1000))
+  const minutes = Math.floor(remaining / 60)
+  const seconds = remaining % 60
+  return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`
 }
 
 function makeRequestId(): string {
@@ -46,6 +53,8 @@ export default function DemoTradingDesk({
   placeDemoOrder,
   closeDemoPosition,
   setDemoOrdersBlocked,
+  startDemoBot,
+  stopDemoBot,
 }: {
   connected: boolean
   pair: string
@@ -54,16 +63,16 @@ export default function DemoTradingDesk({
   placeDemoOrder: (side: Side, requestId: string) => Promise<DemoActionResult>
   closeDemoPosition: (ticket: number, requestId: string) => Promise<DemoActionResult>
   setDemoOrdersBlocked: (blocked: boolean) => Promise<DemoActionResult>
+  startDemoBot: () => Promise<DemoActionResult>
+  stopDemoBot: () => Promise<DemoActionResult>
 }) {
   const [state, setState] = useState<DemoTradingState | null>(null)
   const [updating, setUpdating] = useState(false)
   const [staleError, setStaleError] = useState('')
-  const [botMode, setBotMode] = useState<BotMode>('Stopped')
-  const [notice, setNotice] = useState('Connect and verify an MT5 Demo account to view live positions and demo controls.')
+  const [notice, setNotice] = useState('Connect and verify an MT5 Demo account to view live positions and bridge bot controls.')
   const [busyAction, setBusyAction] = useState(false)
   const [confirming, setConfirming] = useState<PendingConfirm>(null)
-  const lastActedCandleRef = useRef<number | null>(null)
-  const botBusyRef = useRef(false)
+  const [nowMs, setNowMs] = useState(0)
 
   const refresh = useCallback(async (signal: AbortSignal) => {
     setUpdating(true)
@@ -83,13 +92,17 @@ export default function DemoTradingDesk({
   }, [readDemoState])
 
   useEffect(() => {
+    setNowMs(Date.now())
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [])
+
+  useEffect(() => {
     if (!connected) {
-      setBotMode('Stopped')
       setConfirming(null)
       setState(null)
       setStaleError('')
       setUpdating(false)
-      lastActedCandleRef.current = null
       return
     }
     const controller = new AbortController()
@@ -110,6 +123,7 @@ export default function DemoTradingDesk({
   const isDemo = (state?.mode ?? account?.mode) === 'demo'
   const tradingEnabled = Boolean(connected && isDemo && state?.tradingEnabled)
   const blocked = Boolean(state?.blocked)
+  const botRunning = Boolean(connected && state?.bot.running)
   const botOpenCount = state?.botOpenPositions ?? 0
   const maxOpen = state?.limits.maxOpenPositions ?? 1
   const tradesToday = state?.tradesToday ?? 0
@@ -117,57 +131,35 @@ export default function DemoTradingDesk({
   const dailyLossPct = state?.dailyLossPct ?? 0
   const maxDailyLossPct = state?.limits.maxDailyLossPct ?? 3
 
-  // Closed-candle-only automatic bot: acts at most once per closed candle timestamp.
-  useEffect(() => {
-    if (!connected || !state || botMode === 'Stopped' || botBusyRef.current) return
-    if (state.blocked || !isDemo) {
-      setBotMode('Stopped')
-      setNotice(state.blocked ? 'Bot stopped because new orders are blocked.' : 'Bot stopped: only MT5 DEMO accounts are allowed.')
-      return
+  async function handleStartBot() {
+    setBusyAction(true)
+    try {
+      const res = await startDemoBot()
+      setNotice(res.status === 'ok'
+        ? 'Bridge bot started. It runs inside the bridge even if you close this tab.'
+        : res.message || `Unable to start bot (${res.status}).`)
+      await refresh(AbortSignal.timeout(10000))
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : 'Failed to start bot.')
+    } finally {
+      setBusyAction(false)
     }
-    const candles = state.closedCandles
-    if (candles.length < 2) return
-    const latestClosed = candles[candles.length - 1]
-    const previousClosed = candles[candles.length - 2]
-    if (lastActedCandleRef.current === null) {
-      // Establish baseline on start so bot waits for the next newly closed candle.
-      lastActedCandleRef.current = latestClosed.time
-      return
-    }
-    if (latestClosed.time <= lastActedCandleRef.current) return
-    lastActedCandleRef.current = latestClosed.time
+  }
 
-    const side: Side = latestClosed.close >= previousClosed.close ? 'Buy' : 'Sell'
-    if (botMode === 'Dry run') {
-      setNotice(`Dry run (closed candle ${formatLogTime(latestClosed.time)} UTC): ${side} signal on ${state.symbol}. No order was placed.`)
-      return
+  async function handleStopBot() {
+    setBusyAction(true)
+    try {
+      const res = await stopDemoBot()
+      setNotice(res.status === 'ok'
+        ? 'Bridge bot stopped.'
+        : res.message || `Unable to stop bot (${res.status}).`)
+      await refresh(AbortSignal.timeout(10000))
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : 'Failed to stop bot.')
+    } finally {
+      setBusyAction(false)
     }
-    if (!state.tradingEnabled) {
-      setBotMode('Stopped')
-      setNotice('Restart the bridge with --allow-demo-trading to run automatic demo orders.')
-      return
-    }
-    if (state.botOpenPositions >= state.limits.maxOpenPositions || state.tradesToday >= state.limits.maxTradesPerDay) {
-      setNotice(`Closed candle ${formatLogTime(latestClosed.time)} UTC: ${side} signal skipped because bridge limits are reached.`)
-      return
-    }
-
-    botBusyRef.current = true
-    const reqId = makeRequestId()
-    void placeDemoOrder(side, reqId)
-      .then((res) => {
-        setNotice(res.status === 'ok'
-          ? `Bot placed demo ${side} order on ${state.symbol} (${state.lotSize.toFixed(2)} lots).`
-          : res.message || `Order refused (${res.status}).`)
-        return refresh(AbortSignal.timeout(10000))
-      })
-      .catch((err) => {
-        setNotice(err instanceof Error ? err.message : 'Order request failed.')
-      })
-      .finally(() => {
-        botBusyRef.current = false
-      })
-  }, [connected, state, botMode, isDemo, placeDemoOrder, refresh])
+  }
 
   async function executeOrder(side: Side) {
     setConfirming(null)
@@ -205,12 +197,9 @@ export default function DemoTradingDesk({
     setBusyAction(true)
     try {
       const res = await setDemoOrdersBlocked(nextBlocked)
-      if (res.status === 'ok') {
-        if (nextBlocked) setBotMode('Stopped')
-        setNotice(nextBlocked ? 'New demo orders are blocked on the bridge.' : 'New demo orders are allowed again on the bridge.')
-      } else {
-        setNotice(res.message || `Unable to update block setting (${res.status}).`)
-      }
+      setNotice(res.status === 'ok'
+        ? (nextBlocked ? 'New demo orders are blocked on the bridge. Closing opposite bot positions is still allowed.' : 'New demo orders are allowed again on the bridge.')
+        : res.message || `Unable to update block setting (${res.status}).`)
       await refresh(AbortSignal.timeout(10000))
     } catch (error) {
       setNotice(error instanceof Error ? error.message : 'Failed to update block setting.')
@@ -232,7 +221,7 @@ export default function DemoTradingDesk({
     ['quote', connected ? `${state?.symbol ?? pair} bid / ask` : 'Market bid / ask', quote ? `${quote.bid.toFixed(quote.digits)} / ${quote.ask.toFixed(quote.digits)}` : '—'],
     ['equity', isDemo ? 'Demo equity' : 'Account equity', connected ? formatAmount(state?.equity ?? account?.equity) : '—'],
     ['balance', isDemo ? 'Demo balance' : 'Account balance', connected ? formatAmount(state?.balance ?? account?.balance) : '—'],
-    ['bot', 'Bot', connected ? botMode : 'Stopped'],
+    ['bot', 'Bridge bot', connected ? (botRunning ? 'Running' : 'Stopped') : 'Stopped'],
   ]
 
   const earningsCards = [
@@ -242,12 +231,15 @@ export default function DemoTradingDesk({
   ] as const
 
   const canPlaceOrder = tradingEnabled && !blocked && !busyAction && botOpenCount < maxOpen && tradesToday < maxTrades && dailyLossPct < maxDailyLossPct
+  const lastCandleText = connected && state?.bot.lastCandleTime ? `${formatLogTime(state.bot.lastCandleTime)} UTC` : '—'
+  const nextCountdown = connected && botRunning && nowMs ? formatCountdown(state?.bot.nextCandleTime, nowMs) : '—'
+  const activityLog = connected ? (state?.bot.activityLog ?? []) : []
 
   return <section aria-labelledby="demo-desk-title" className="mt-5 grid gap-3">
     <header className="flex flex-wrap items-center justify-between gap-2 text-(--workspace-ink)">
       <div>
         <h2 id="demo-desk-title" className="font-display text-2xl font-bold tracking-tight">Demo Trading Desk</h2>
-        <p className="text-sm text-(--workspace-muted)">Shows live MT5 data when connected. Real orders are sent only to verified MT5 DEMO accounts with <code className="font-mono">--allow-demo-trading</code>.</p>
+        <p className="text-sm text-(--workspace-muted)">Live MT5 data when connected. Real orders run only on verified MT5 DEMO accounts with <code className="font-mono">--allow-demo-trading</code>.</p>
       </div>
       <div className="flex items-center gap-2">
         {statusBadge && <span role="status" className={`rounded-md border px-2 py-1 text-xs font-semibold ${statusBadge === 'Stale' ? 'border-amber/30 bg-[#32281f] text-amber' : 'border-line bg-[#3c3a37] text-muted'}`}>{statusBadge}</span>}
@@ -256,11 +248,12 @@ export default function DemoTradingDesk({
     </header>
 
     {connected && !isDemo && <p role="alert" className="rounded-lg border border-amber/30 bg-[#32281f] p-3 text-sm text-amber">You are connected to a REAL account. Order execution is permanently disabled and cannot be overridden.</p>}
-    {connected && isDemo && state && !state.tradingEnabled && <p role="status" className="rounded-lg border border-line bg-[#241d34] p-3 text-sm text-muted">Bridge is running in read-only mode. Restart it with <code className="font-mono text-ink">--allow-demo-trading</code> and approve this browser again to enable demo orders.</p>}
+    {connected && isDemo && state && !state.tradingEnabled && <p role="status" className="rounded-lg border border-line bg-[#241d34] p-3 text-sm text-muted">Bridge is running in read-only mode. Restart it with <code className="font-mono text-ink">--allow-demo-trading</code> and approve this browser again to enable demo trading.</p>}
+    {connected && state?.bot.lastError && <p role="alert" className="rounded-lg border border-amber/30 bg-[#32281f] p-3 text-sm text-amber">{state.bot.lastError}</p>}
     {connected && staleError && <p role="alert" className="rounded-lg border border-amber/30 bg-[#32281f] p-3 text-sm text-amber">{staleError}</p>}
 
     <dl className={`${card} grid grid-cols-2 gap-x-4 gap-y-3 sm:grid-cols-[1.45fr_1fr_1fr_1fr]`}>
-      {stats.map(([key, label, value]) => <div className="min-w-0" key={key}><dt className="text-sm text-muted">{label}</dt><dd className="mt-1 min-h-5 font-mono text-sm font-semibold tabular-nums wrap-anywhere sm:min-h-6 sm:text-base">{value}</dd></div>)}
+      {stats.map(([key, label, value]) => <div className="min-w-0" key={key}><dt className="text-sm text-muted">{label}</dt><dd className={`mt-1 min-h-5 font-mono text-sm font-semibold tabular-nums wrap-anywhere sm:min-h-6 sm:text-base ${key === 'bot' && botRunning ? 'text-mint' : ''}`}>{value}</dd></div>)}
     </dl>
 
     <div className="grid gap-3 sm:grid-cols-3">
@@ -277,6 +270,9 @@ export default function DemoTradingDesk({
 
     <div className={`${card} grid gap-4`}>
       <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted">
+        <span>Status: <strong className={botRunning ? 'text-mint' : 'text-ink'}>{botRunning ? 'Running' : 'Stopped'}</strong></span>
+        <span>Last candle: <strong className="font-mono text-ink">{lastCandleText}</strong></span>
+        <span>Next candle in: <strong className="font-mono text-ink">{nextCountdown}</strong></span>
         <span>Symbol: <strong className="text-ink">{state?.symbol ?? 'EURUSDm'}</strong></span>
         <span>Size: <strong className="text-ink">{(state?.lotSize ?? 0.01).toFixed(2)} lot</strong></span>
         <span>Bot open: <strong className="text-ink">{botOpenCount}/{maxOpen}</strong></span>
@@ -284,15 +280,14 @@ export default function DemoTradingDesk({
         <span>Daily loss: <strong className={dailyLossPct >= maxDailyLossPct ? 'text-rose' : 'text-ink'}>{dailyLossPct.toFixed(2)}%/{maxDailyLossPct}%</strong></span>
       </div>
       <fieldset disabled={!connected || busyAction}>
-        <legend className="mb-2 text-sm font-semibold text-muted">Automatic bot · closed M15 candles only</legend>
+        <legend className="mb-2 text-sm font-semibold text-muted">Bridge bot · EMA 9/21 on closed M15 candles</legend>
         <div className="flex flex-wrap gap-2">
-          <button type="button" className={control} disabled={botMode === 'Dry run'} onClick={() => { lastActedCandleRef.current = state?.closedCandles.at(-1)?.time ?? null; setBotMode('Dry run'); setNotice('Dry run started. Waiting for the next closed candle (keep this tab open).') }}>Start dry run</button>
-          <button type="button" className={control} disabled={botMode === 'Demo trading' || !tradingEnabled || blocked} onClick={() => { lastActedCandleRef.current = state?.closedCandles.at(-1)?.time ?? null; setBotMode('Demo trading'); setNotice('Demo trading bot started. It acts at most once per closed candle (keep this tab open).') }}>Start demo trading</button>
-          <button type="button" className={control} disabled={botMode === 'Stopped'} onClick={() => { setBotMode('Stopped'); setNotice('Bot stopped.') }}>Stop bot</button>
+          <button type="button" className={positive} disabled={botRunning || !tradingEnabled} onClick={() => void handleStartBot()}>Start bot</button>
+          <button type="button" className={control} disabled={!botRunning} onClick={() => void handleStopBot()}>Stop bot</button>
           <button type="button" className={danger} disabled={!connected || !isDemo || blocked} onClick={() => void toggleBlocked(true)}>Block all new orders</button>
           <button type="button" className={control} disabled={!connected || !isDemo || !blocked} onClick={() => void toggleBlocked(false)}>Allow orders again</button>
         </div>
-        <p className="mt-2 text-xs text-muted">Keep this browser tab open while the automatic bot is running. Stopping the tab or disconnecting stops the bot.</p>
+        <p className="mt-2 text-xs text-muted">Runs inside the bridge process and keeps running if you close this tab. Stops automatically when the bridge restarts. Opposite EMA crosses still close the bot’s own position even if new orders are blocked or limits are reached.</p>
       </fieldset>
       <fieldset disabled={!connected || busyAction}>
         <legend className="mb-2 text-sm font-semibold text-muted">Manual demo order · {(state?.lotSize ?? 0.01).toFixed(2)} lot ({state?.symbol ?? 'EURUSDm'})</legend>
@@ -344,6 +339,31 @@ export default function DemoTradingDesk({
                     ? <button type="button" className={`${control} min-h-9 px-2.5 text-xs`} disabled={!tradingEnabled || busyAction} onClick={() => setConfirming({ kind: 'close', ticket: pos.ticket, symbol: pos.symbol, side: pos.side, volume: pos.volume })}>Close</button>
                     : <span className="text-xs text-muted">External</span>}
                 </td>
+              </tr>
+            })}
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section className={card} aria-labelledby="demo-bot-log-title">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+        <h3 id="demo-bot-log-title" className="text-sm font-semibold">Bot activity log <span className="ml-1 text-muted">({activityLog.length})</span></h3>
+        <span className="rounded-md border border-violet/25 bg-[#29213d] px-2 py-0.5 text-xs font-bold text-violet">EMA 9/21</span>
+      </div>
+      <div className="max-h-56 min-h-[5rem] overflow-auto focus-visible:outline-2 focus-visible:outline-violet" tabIndex={0} role="region" aria-label="Bridge bot activity log">
+        <table className="w-full min-w-[32rem] text-left text-sm tabular-nums">
+          <thead className="sticky top-0 border-b border-line bg-panel text-muted">
+            <tr>{['Time (UTC)', 'Event', 'Reason'].map((heading) => <th key={heading} scope="col" className="py-2 pr-3 font-medium last:pr-0">{heading}</th>)}</tr>
+          </thead>
+          <tbody>
+            {!activityLog.length && <tr><td colSpan={3} className="py-3 text-muted">{connected ? 'No bot activity yet. Start the bot to evaluate closed M15 candles.' : 'Connect MT5 to view bot activity.'}</td></tr>}
+            {activityLog.map((entry) => {
+              const eventClass = entry.level === 'error' ? 'text-rose' : entry.level === 'warn' ? 'text-amber' : 'text-ink'
+              return <tr key={entry.id} className="border-b border-line last:border-0">
+                <td className="py-2 pr-3 font-mono text-muted">{formatLogTime(entry.time)}</td>
+                <td className={`py-2 pr-3 font-semibold whitespace-nowrap ${eventClass}`}>{entry.event}</td>
+                <td className="py-2 text-muted">{entry.reason}</td>
               </tr>
             })}
           </tbody>

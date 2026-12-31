@@ -391,7 +391,8 @@ class FakeMt5:
     def __init__(self, *, trade_mode=0, equity=10000.0, balance=10000.0,
                  bid=1.10000, ask=1.10010, stops_level=10, freeze_level=0,
                  tick_value=1.0, tick_size=0.00001, positions=None, deals=None,
-                 rates=None, check_retcode=0, send_retcode=10009, send_comment="ok"):
+                 rates=None, check_retcode=0, send_retcode=10009, send_comment="ok",
+                 trade_allowed=True):
         self.trade_mode = trade_mode
         self.equity = equity
         self.balance = balance
@@ -407,6 +408,7 @@ class FakeMt5:
         self.check_retcode = check_retcode
         self.send_retcode = send_retcode
         self.send_comment = send_comment
+        self.trade_allowed = trade_allowed
         self.check_calls = []
         self.send_calls = []
 
@@ -417,7 +419,7 @@ class FakeMt5:
         return None
 
     def terminal_info(self):
-        return Row(connected=True)
+        return Row(connected=True, trade_allowed=self.trade_allowed)
 
     def account_info(self):
         return Row(
@@ -660,6 +662,180 @@ class DemoTradingTests(unittest.TestCase):
         self.assertIn("Closed (stop-loss)", events)
         self.assertIn("Bot opened", events)
         self.assertIn("Opened", events)
+
+
+def make_cross_rates(direction: str, count: int = 110, end_time: int = 1_700_000_000):
+    """Build >= 100 closed M15 candles whose final closed bar triggers an EMA 9/21 cross."""
+    step_s = 900
+    start_time = end_time - (count - 1) * step_s
+    closes = []
+    if direction == "Buy":
+        # Flat slightly downward drift so EMA9 <= EMA21, then a sharp uptick to cross above.
+        for i in range(count - 1):
+            closes.append(1.10500 - i * 0.00002)
+        closes.append(closes[-1] + 0.00250)
+    else:
+        # Flat slightly upward drift so EMA9 >= EMA21, then a sharp drop to cross below.
+        for i in range(count - 1):
+            closes.append(1.10000 + i * 0.00002)
+        closes.append(closes[-1] - 0.00250)
+
+    bars = []
+    for i, close_p in enumerate(closes):
+        open_p = closes[i - 1] if i > 0 else close_p
+        high_p = max(open_p, close_p) + 0.00010
+        low_p = min(open_p, close_p) - 0.00010
+        bars.append({
+            "time": start_time + i * step_s,
+            "open": open_p,
+            "high": high_p,
+            "low": low_p,
+            "close": close_p,
+            "tick_volume": 120,
+        })
+    return bars
+
+
+class DemoBotTests(unittest.TestCase):
+    LOGIN = "12345678"
+    SERVER = "Exness-MT5Trial"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = Path(self.tmp.name) / "paired.json"
+        self.demo_state = Path(self.tmp.name) / "demo-state.json"
+        self.latest_candle = 1_700_000_000
+        self.now = float(self.latest_candle + 905)  # 5s after candle close (fresh)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def make_bridge(self, mt5, *, allow_demo_trading=True):
+        app = bridge["create_bridge"](
+            mt5,
+            ORIGIN,
+            allow_demo_trading=allow_demo_trading,
+            store_path=self.store,
+            demo_state_path=self.demo_state,
+            now_fn=lambda: self.now,
+        )
+        return app
+
+    def test_bot_starts_stopped_even_after_restart(self):
+        mt5 = FakeMt5(rates=make_cross_rates("Buy", end_time=self.latest_candle))
+        app1 = self.make_bridge(mt5)
+        self.assertFalse(app1._bot.snapshot()["running"])
+        start_res = call_mcp_tool(app1, "start_demo_bot", {"login": self.LOGIN, "server": self.SERVER})
+        self.assertEqual(start_res["status"], "ok")
+        self.assertTrue(app1._bot.snapshot()["running"])
+        app1._bot.stop()
+
+        # New bridge instance (restart) always starts Stopped.
+        app2 = self.make_bridge(mt5)
+        self.assertFalse(app2._bot.snapshot()["running"])
+
+    def test_ema_cross_buy_entry_and_acts_once_per_candle(self):
+        rates = make_cross_rates("Buy", end_time=self.latest_candle)
+        self.assertEqual(bridge["_detect_ema_cross"](rates), "Buy")
+        mt5 = FakeMt5(rates=rates)
+        app = self.make_bridge(mt5)
+        bot = app._bot
+        bot._running = True
+        bot._login = self.LOGIN
+        bot._server = self.SERVER
+
+        bot.step()
+        self.assertEqual(len(mt5.send_calls), 1)
+        req = mt5.send_calls[0]
+        self.assertEqual(req["type"], FakeMt5.ORDER_TYPE_BUY)
+        self.assertEqual(req["magic"], bridge["BOT_MAGIC"])
+        self.assertLess(req["sl"], req["price"])
+        self.assertGreater(req["tp"], req["price"])
+
+        # Stepping again on the same closed candle does not open a second order.
+        bot.step()
+        self.assertEqual(len(mt5.send_calls), 1)
+
+    def test_opposite_cross_closes_bot_position_even_when_blocked_and_ignores_foreign(self):
+        rates = make_cross_rates("Sell", end_time=self.latest_candle)
+        self.assertEqual(bridge["_detect_ema_cross"](rates), "Sell")
+        bot_buy = Row(ticket=2001, symbol="EURUSDm", type=0, volume=0.01, magic=bridge["BOT_MAGIC"])
+        foreign_buy = Row(ticket=3001, symbol="EURUSDm", type=0, volume=0.05, magic=424242)
+        mt5 = FakeMt5(rates=rates, positions=[bot_buy, foreign_buy])
+        app = self.make_bridge(mt5)
+
+        # Block new orders: bot must STILL close its own opposite position, NOT touch foreign, and NOT open new Sell.
+        call_mcp_tool(app, "set_demo_orders_blocked", {"login": self.LOGIN, "server": self.SERVER, "blocked": True})
+        bot = app._bot
+        bot._running = True
+        bot._login = self.LOGIN
+        bot._server = self.SERVER
+        bot.step()
+
+        self.assertEqual(len(mt5.send_calls), 1)
+        self.assertEqual(mt5.send_calls[0].get("position"), 2001)
+        events = [entry["event"] for entry in bot.snapshot()["activityLog"]]
+        self.assertIn("Closed", events)
+        self.assertIn("Skipped", events)
+
+    def test_failed_close_logs_error_and_retries_next_tick(self):
+        rates = make_cross_rates("Sell", end_time=self.latest_candle)
+        bot_buy = Row(ticket=4001, symbol="EURUSDm", type=0, volume=0.01, magic=bridge["BOT_MAGIC"])
+        mt5 = FakeMt5(rates=rates, positions=[bot_buy], send_retcode=10021, send_comment="no quotes")
+        app = self.make_bridge(mt5)
+        bot = app._bot
+        bot._running = True
+        bot._login = self.LOGIN
+        bot._server = self.SERVER
+
+        bot.step()
+        self.assertEqual(len(mt5.send_calls), 1)
+        self.assertEqual(mt5.send_calls[0].get("position"), 4001)
+        self.assertEqual(bot.snapshot()["activityLog"][0]["event"], "Close failed")
+
+        # Next tick retries the failed close and succeeds, then opens Sell.
+        self.now += 20.0
+        mt5.send_retcode = 10009
+        mt5.send_comment = "ok"
+        original_order_send = mt5.order_send
+
+        def closing_order_send(request):
+            res = original_order_send(request)
+            if request.get("position") == 4001:
+                mt5.positions = []
+            return res
+
+        mt5.order_send = closing_order_send
+        bot.step()
+        self.assertEqual(len(mt5.send_calls), 3)  # failed close, retry close, new Sell
+        self.assertEqual(mt5.send_calls[1].get("position"), 4001)
+        self.assertIsNone(mt5.send_calls[2].get("position"))
+        self.assertEqual(mt5.send_calls[2]["type"], FakeMt5.ORDER_TYPE_SELL)
+
+    def test_stale_data_and_algo_trading_off_do_not_trade(self):
+        # Stale candle data (> 2 M15 bars after close).
+        stale_rates = make_cross_rates("Buy", end_time=self.latest_candle - 7200)
+        mt5_stale = FakeMt5(rates=stale_rates)
+        app_stale = self.make_bridge(mt5_stale)
+        bot_stale = app_stale._bot
+        bot_stale._running = True
+        bot_stale._login = self.LOGIN
+        bot_stale._server = self.SERVER
+        bot_stale.step()
+        self.assertEqual(mt5_stale.send_calls, [])
+        self.assertIn("Stale", bot_stale.snapshot()["activityLog"][0]["reason"])
+
+        # Algo Trading turned off in MT5 terminal.
+        fresh_rates = make_cross_rates("Buy", end_time=self.latest_candle)
+        mt5_off = FakeMt5(rates=fresh_rates, trade_allowed=False)
+        app_off = self.make_bridge(mt5_off)
+        bot_off = app_off._bot
+        bot_off._running = True
+        bot_off._login = self.LOGIN
+        bot_off._server = self.SERVER
+        bot_off.step()
+        self.assertEqual(mt5_off.send_calls, [])
+        self.assertIn("Algo Trading", bot_off.snapshot()["activityLog"][0]["reason"])
 
 
 if __name__ == "__main__":
