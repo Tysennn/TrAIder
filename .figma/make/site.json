@@ -1,0 +1,10 @@
+{
+  "description": "Monitor selected forex markets and view AI bot decisions to hold, buy, sell, or wait, with reasoning and a connector for compatible trading platforms.",
+  "robots": {
+    "index": false
+  },
+  "accessibility": {
+    "addBypassLinks": false,
+    "ignoreReducedMotion": false
+  }
+}
