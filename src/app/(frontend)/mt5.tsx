@@ -349,18 +349,31 @@ export function useMt5Connection() {
 }
 
 export function useMt5Overview(connected: boolean, pair: Pair, period: Period, read: ReturnType<typeof useMt5Connection>['readOverview']) {
-  const [result, setResult] = useState<{ pair: Pair; period: Period; data?: Mt5Overview; error?: string } | null>(null)
+  const [result, setResult] = useState<{ pair: Pair; period: Period; data?: Mt5Overview; error?: string; updating: boolean } | null>(null)
   useEffect(() => {
-    setResult(null)
-    if (!connected) return
+    if (!connected) {
+      setResult(null)
+      return
+    }
+    setResult((prev) => prev && prev.pair === pair && prev.period === period
+      ? { ...prev, updating: true }
+      : { pair, period, updating: true })
     const controller = new AbortController()
     let timer: ReturnType<typeof setTimeout>
     async function update() {
+      setResult((prev) => prev && prev.pair === pair && prev.period === period
+        ? { ...prev, updating: true }
+        : { pair, period, updating: true })
       try {
         const data = await read(pair, period, controller.signal)
-        if (!controller.signal.aborted) setResult({ pair, period, data })
+        if (!controller.signal.aborted) setResult({ pair, period, data, updating: false })
       } catch (error) {
-        if (!controller.signal.aborted) setResult({ pair, period, error: error instanceof SyntaxError ? 'The bridge returned an unreadable overview.' : error instanceof Error ? error.message : unavailable })
+        if (!controller.signal.aborted) {
+          const message = error instanceof SyntaxError ? 'The bridge returned an unreadable overview.' : error instanceof Error ? error.message : unavailable
+          setResult((prev) => prev && prev.pair === pair && prev.period === period && prev.data
+            ? { ...prev, error: message, updating: false }
+            : { pair, period, error: message, updating: false })
+        }
       } finally {
         if (!controller.signal.aborted) timer = setTimeout(() => void update(), 15000)
       }
