@@ -25,7 +25,7 @@ HOST = "127.0.0.1"
 PORT = 8765
 MCP_PATH = "/mcp"
 PAIR_PATH = "/pair"
-BRIDGE_VERSION = "2.5.0"
+BRIDGE_VERSION = "2.6.0"
 MAX_UPDATE_BODY_BYTES = 512 * 1024
 MAX_PAIR_BODY_BYTES = 256
 PAIR_TIMEOUT_SECONDS = 60.0
@@ -88,10 +88,93 @@ BOT_H1_CANDLE_COUNT = 60
 MIN_H1_CANDLES = 25
 H1_SECONDS = 3600
 H4_SECONDS = 4 * 3600
+M15_SECONDS = 900
 MAX_CANDLE_STALE_SECONDS = 2 * H1_SECONDS
 SESSION_START_HOUR = 8
 SESSION_END_HOUR = 17
 WEEKEND_CLOSE_HOUR = 20
+
+STRATEGY_TREND_BREAKOUT = "trend_breakout"
+STRATEGY_LONDON_RANGE = "london_range_breakout"
+STRATEGY_RANGE_REVERSION = "range_reversion"
+STRATEGY_TREND_PULLBACK = "trend_pullback"
+VALID_STRATEGIES = (
+    STRATEGY_TREND_BREAKOUT,
+    STRATEGY_LONDON_RANGE,
+    STRATEGY_RANGE_REVERSION,
+    STRATEGY_TREND_PULLBACK,
+)
+
+# Fixed parameters for intraday strategies B, C, D (never tuned per market).
+INTRADAY_ENTRY_START_HOUR = 8
+INTRADAY_ENTRY_END_HOUR = 16
+INTRADAY_CLOSE_HOUR = 17
+
+LRB_RANGE_START_HOUR = 6
+LRB_RANGE_END_HOUR = 8
+LRB_ENTRY_END_HOUR = 11
+LRB_RR = 1.5
+
+RR_ADX_PERIOD = 14
+RR_ADX_MAX = 20.0
+RR_BB_PERIOD = 20
+RR_BB_STD = 2.0
+RR_RSI_PERIOD = 14
+RR_RSI_LOW = 30.0
+RR_RSI_HIGH = 70.0
+RR_SL_ATR_MULT = 1.5
+
+TPB_H1_EMA_FAST = 50
+TPB_H1_EMA_SLOW = 200
+TPB_M15_EMA = 20
+TPB_SL_ATR_MULT = 1.5
+TPB_RR = 1.5
+
+BACKTEST_MIN_M15_BARS = 2000
+
+STRATEGY_LIBRARY: tuple[dict[str, Any], ...] = (
+    {
+        "id": STRATEGY_TREND_BREAKOUT,
+        "code": "A",
+        "name": "Trend Breakout",
+        "timeframe": "1H",
+        "direction": "Both",
+        "rules": "H4 EMA 50/200 defines trend (buy only above, sell only below). H1 close breaks previous 20-bar high/low. Stop: 1.5 x H1 ATR(14). Target: 2R. Exit on opposite H1 10-bar high/low or Friday 20:00 UTC. Entries: 08:00-17:00 UTC.",
+        "riskRules": "Max 1% equity risk at stop (incl. costs), max 0.10 lot, 1 open position, 2 trades/day, 3% daily loss limit, 10% peak drawdown halt, news blackout ±30m.",
+        "label": "Unproven until tested",
+    },
+    {
+        "id": STRATEGY_LONDON_RANGE,
+        "code": "B",
+        "name": "London Range Breakout",
+        "timeframe": "15M",
+        "direction": "Both",
+        "rules": "Range = 06:00-08:00 UTC on M15. Enter on the first M15 close outside the range during 08:00-11:00 UTC. Stop: opposite side of the range. Target: 1.5R. Close by 17:00 UTC.",
+        "riskRules": "Max 1% equity risk at stop (incl. costs), max 0.10 lot, 1 open position, 2 trades/day, 3% daily loss limit, 10% peak drawdown halt, news blackout ±30m.",
+        "label": "Unproven until tested",
+    },
+    {
+        "id": STRATEGY_RANGE_REVERSION,
+        "code": "C",
+        "name": "Range Reversion",
+        "timeframe": "15M",
+        "direction": "Both",
+        "rules": "M15 only when ADX(14) < 20. Buy on close below Bollinger(20,2) with RSI(14) < 30; sell on close above Bollinger(20,2) with RSI(14) > 70. Stop: 1.5 x M15 ATR(14). Exit at middle band (SMA 20). Entries: 08:00-16:00 UTC, close by 17:00 UTC.",
+        "riskRules": "Max 1% equity risk at stop (incl. costs), max 0.10 lot, 1 open position, 2 trades/day, 3% daily loss limit, 10% peak drawdown halt, news blackout ±30m.",
+        "label": "Unproven until tested",
+    },
+    {
+        "id": STRATEGY_TREND_PULLBACK,
+        "code": "D",
+        "name": "Trend Pullback",
+        "timeframe": "15M",
+        "direction": "Both",
+        "rules": "H1 EMA 50/200 sets direction. On M15 enter when price pulls back to EMA 20 and closes back in that direction. Stop: 1.5 x M15 ATR(14). Target: 1.5R. Entries: 08:00-16:00 UTC, close by 17:00 UTC.",
+        "riskRules": "Max 1% equity risk at stop (incl. costs), max 0.10 lot, 1 open position, 2 trades/day, 3% daily loss limit, 10% peak drawdown halt, news blackout ±30m.",
+        "label": "Unproven until tested",
+    },
+)
+STRATEGY_NAME_BY_ID: dict[str, str] = {s["id"]: s["name"] for s in STRATEGY_LIBRARY}
 NEWS_FEED_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 NEWS_FETCH_INTERVAL_SECONDS = 3600.0
 MAX_NEWS_BODY_BYTES = 2 * 1024 * 1024
@@ -1252,13 +1335,176 @@ def _compute_atr_aligned(bars: list[dict[str, Any]], period: int = ATR_PERIOD) -
     return out
 
 
-def _backtest_config_hash(symbol: str, info) -> str:
+def _compute_rsi_aligned(closes: list[float], period: int = RR_RSI_PERIOD) -> list[float]:
+    """Wilder-smoothed RSI aligned to closes (NaN before warmup)."""
+    out = [math.nan] * len(closes)
+    if len(closes) < period + 1:
+        return out
+    gains = [0.0] * len(closes)
+    losses = [0.0] * len(closes)
+    for i in range(1, len(closes)):
+        delta = closes[i] - closes[i - 1]
+        if delta > 0:
+            gains[i] = delta
+        else:
+            losses[i] = -delta
+    avg_gain = sum(gains[1 : period + 1]) / period
+    avg_loss = sum(losses[1 : period + 1]) / period
+    out[period] = 100.0 if avg_loss == 0 else (100.0 - 100.0 / (1.0 + avg_gain / avg_loss))
+    for i in range(period + 1, len(closes)):
+        avg_gain = (avg_gain * (period - 1) + gains[i]) / period
+        avg_loss = (avg_loss * (period - 1) + losses[i]) / period
+        out[i] = 100.0 if avg_loss == 0 else (100.0 - 100.0 / (1.0 + avg_gain / avg_loss))
+    return out
+
+
+def _compute_bollinger_aligned(
+    closes: list[float],
+    period: int = RR_BB_PERIOD,
+    num_std: float = RR_BB_STD,
+) -> tuple[list[float], list[float], list[float]]:
+    """Return (middle, upper, lower) Bollinger Bands aligned to closes."""
+    n = len(closes)
+    mid = [math.nan] * n
+    upper = [math.nan] * n
+    lower = [math.nan] * n
+    if period <= 0 or n < period:
+        return mid, upper, lower
+    for i in range(period - 1, n):
+        window = closes[i - period + 1 : i + 1]
+        mean = sum(window) / period
+        var = sum((x - mean) ** 2 for x in window) / period
+        sd = math.sqrt(var)
+        mid[i] = mean
+        upper[i] = mean + num_std * sd
+        lower[i] = mean - num_std * sd
+    return mid, upper, lower
+
+
+def _compute_adx_aligned(bars: list[dict[str, Any]], period: int = RR_ADX_PERIOD) -> list[float]:
+    """Wilder ADX aligned to bars (NaN before warmup)."""
+    n = len(bars)
+    out = [math.nan] * n
+    if n < (2 * period + 1):
+        return out
+    tr = [0.0] * n
+    plus_dm = [0.0] * n
+    minus_dm = [0.0] * n
+    for i in range(1, n):
+        h = float(bars[i]["high"])
+        l = float(bars[i]["low"])
+        ph = float(bars[i - 1]["high"])
+        pl = float(bars[i - 1]["low"])
+        pc = float(bars[i - 1]["close"])
+        tr[i] = max(h - l, abs(h - pc), abs(l - pc))
+        up = h - ph
+        down = pl - l
+        plus_dm[i] = up if (up > down and up > 0) else 0.0
+        minus_dm[i] = down if (down > up and down > 0) else 0.0
+
+    atr_s = sum(tr[1 : period + 1])
+    pdm_s = sum(plus_dm[1 : period + 1])
+    mdm_s = sum(minus_dm[1 : period + 1])
+    dxs: list[tuple[int, float]] = []
+    for i in range(period, n):
+        if i > period:
+            atr_s = atr_s - (atr_s / period) + tr[i]
+            pdm_s = pdm_s - (pdm_s / period) + plus_dm[i]
+            mdm_s = mdm_s - (mdm_s / period) + minus_dm[i]
+        if atr_s <= 0:
+            dxs.append((i, 0.0))
+            continue
+        pdi = 100.0 * (pdm_s / atr_s)
+        mdi = 100.0 * (mdm_s / atr_s)
+        denom = pdi + mdi
+        dxs.append((i, 100.0 * abs(pdi - mdi) / denom if denom > 0 else 0.0))
+
+    if len(dxs) < period:
+        return out
+    adx = sum(v for _, v in dxs[:period]) / period
+    out[dxs[period - 1][0]] = adx
+    for idx, val in dxs[period:]:
+        adx = (adx * (period - 1) + val) / period
+        out[idx] = adx
+    return out
+
+
+def evaluate_london_range_signal(
+    *,
+    bar_close: float,
+    range_high: float | None,
+    range_low: float | None,
+    hour_utc: int,
+    already_traded_today: bool,
+) -> str | None:
+    """B. London Range Breakout: first M15 close outside 06:00-08:00 range during 08:00-11:00 UTC."""
+    if already_traded_today or range_high is None or range_low is None:
+        return None
+    if not (LRB_RANGE_END_HOUR <= hour_utc < LRB_ENTRY_END_HOUR):
+        return None
+    if not (range_high > range_low):
+        return None
+    if bar_close > range_high:
+        return "Buy"
+    if bar_close < range_low:
+        return "Sell"
+    return None
+
+
+def evaluate_range_reversion_signal(
+    *,
+    bar_close: float,
+    adx: float,
+    rsi: float,
+    bb_mid: float,
+    bb_upper: float,
+    bb_lower: float,
+) -> dict[str, Any]:
+    """C. Range Reversion: ADX < 20; buy below lower BB with RSI < 30, sell above upper BB with RSI > 70."""
+    entry: str | None = None
+    if (
+        math.isfinite(adx) and math.isfinite(rsi)
+        and math.isfinite(bb_lower) and math.isfinite(bb_upper)
+        and adx < RR_ADX_MAX
+    ):
+        if bar_close < bb_lower and rsi < RR_RSI_LOW:
+            entry = "Buy"
+        elif bar_close > bb_upper and rsi > RR_RSI_HIGH:
+            entry = "Sell"
+    exit_long = math.isfinite(bb_mid) and bar_close >= bb_mid
+    exit_short = math.isfinite(bb_mid) and bar_close <= bb_mid
+    return {"entry": entry, "exitLong": exit_long, "exitShort": exit_short}
+
+
+def evaluate_trend_pullback_signal(
+    *,
+    h1_fast: float,
+    h1_slow: float,
+    m15_low: float,
+    m15_high: float,
+    m15_close: float,
+    m15_ema20: float,
+) -> str | None:
+    """D. Trend Pullback: H1 EMA 50/200 direction; M15 pullback to EMA 20 closing back in trend."""
+    if not (math.isfinite(h1_fast) and math.isfinite(h1_slow) and math.isfinite(m15_ema20)):
+        return None
+    if h1_fast > h1_slow:
+        if m15_low <= m15_ema20 and m15_close > m15_ema20:
+            return "Buy"
+    elif h1_fast < h1_slow:
+        if m15_high >= m15_ema20 and m15_close < m15_ema20:
+            return "Sell"
+    return None
+
+
+def _backtest_config_hash(symbol: str, info, strategy_id: str = STRATEGY_TREND_BREAKOUT) -> str:
     """Hash strategy rules, risk limits, and symbol contract/cost specs.
 
     Any change invalidates previously saved backtest passes automatically.
     """
     payload = {
         "symbol": symbol,
+        "strategyId": strategy_id,
         "strategy": {
             "h4EmaFast": H4_EMA_FAST,
             "h4EmaSlow": H4_EMA_SLOW,
@@ -1270,6 +1516,24 @@ def _backtest_config_hash(symbol: str, info) -> str:
             "sessionStartHour": SESSION_START_HOUR,
             "sessionEndHour": SESSION_END_HOUR,
             "weekendCloseHour": WEEKEND_CLOSE_HOUR,
+            "lrbRangeStart": LRB_RANGE_START_HOUR,
+            "lrbRangeEnd": LRB_RANGE_END_HOUR,
+            "lrbEntryEnd": LRB_ENTRY_END_HOUR,
+            "lrbRr": LRB_RR,
+            "rrAdxPeriod": RR_ADX_PERIOD,
+            "rrAdxMax": RR_ADX_MAX,
+            "rrBbPeriod": RR_BB_PERIOD,
+            "rrBbStd": RR_BB_STD,
+            "rrRsiPeriod": RR_RSI_PERIOD,
+            "rrRsiLow": RR_RSI_LOW,
+            "rrRsiHigh": RR_RSI_HIGH,
+            "tpbH1Fast": TPB_H1_EMA_FAST,
+            "tpbH1Slow": TPB_H1_EMA_SLOW,
+            "tpbM15Ema": TPB_M15_EMA,
+            "tpbRr": TPB_RR,
+            "intradayEntryStart": INTRADAY_ENTRY_START_HOUR,
+            "intradayEntryEnd": INTRADAY_ENTRY_END_HOUR,
+            "intradayCloseHour": INTRADAY_CLOSE_HOUR,
         },
         "risk": {
             "maxRiskPerTradePct": MAX_RISK_PER_TRADE_PCT,
@@ -1329,18 +1593,30 @@ def _evaluate_saved_backtest(
     *,
     info,
     now: float,
+    strategy_id: str = STRATEGY_TREND_BREAKOUT,
 ) -> tuple[bool, dict[str, Any] | None, str | None]:
-    """Return (valid_pass, annotated_entry, invalid_reason)."""
+    """Return (valid_pass, annotated_entry, invalid_reason) for exact market + strategy."""
     acct = store.get("accounts", {}).get(account_key)
-    entry = acct.get(symbol) if isinstance(acct, dict) else None
-    if not isinstance(entry, dict):
-        return False, None, "No backtest has been run for this market yet."
+    root = acct.get(symbol) if isinstance(acct, dict) else None
+    if not isinstance(root, dict):
+        return False, None, f"No backtest has been run for {symbol} ({STRATEGY_NAME_BY_ID.get(strategy_id, strategy_id)})."
+
+    strategies = root.get("strategies")
+    if isinstance(strategies, dict):
+        entry = strategies.get(strategy_id)
+        if not isinstance(entry, dict):
+            return False, None, f"No backtest result found for {STRATEGY_NAME_BY_ID.get(strategy_id, strategy_id)} on {symbol}."
+    else:
+        # Backward compatibility for legacy single-strategy saved records (trend_breakout only).
+        if strategy_id != STRATEGY_TREND_BREAKOUT:
+            return False, None, f"No backtest result found for {STRATEGY_NAME_BY_ID.get(strategy_id, strategy_id)} on {symbol}."
+        entry = root
 
     annotated = dict(entry)
     tested_at = _safe_float(entry.get("testedAt"), 0.0)
     expires_at = _safe_float(entry.get("expiresAt"), tested_at + BACKTEST_PASS_TTL_SECONDS)
     expired = now > expires_at
-    current_hash = _backtest_config_hash(symbol, info) if info is not None else str(entry.get("configHash", ""))
+    current_hash = _backtest_config_hash(symbol, info, strategy_id) if info is not None else str(entry.get("configHash", ""))
     hash_mismatch = bool(info is not None and entry.get("configHash") != current_hash)
     annotated["expired"] = expired
     annotated["configChanged"] = hash_mismatch
@@ -1841,6 +2117,580 @@ def run_trend_breakout_backtest(
     }
 
 
+def _finalize_strategy_result(
+    *,
+    strategy_id: str,
+    symbol: str,
+    older: dict[str, Any],
+    newer: dict[str, Any],
+    initial_equity: float,
+    h1_count: int,
+    h4_count: int,
+    m15_count: int,
+    tested_at: int,
+    expires_at: int,
+    config_hash: str,
+) -> dict[str, Any]:
+    reasons: list[str] = []
+    not_enough_data = False
+    if newer["trades"] < BACKTEST_MIN_NEW_TRADES:
+        not_enough_data = True
+        reasons.append(f"Newest 30% has {newer['trades']} trades (need at least {BACKTEST_MIN_NEW_TRADES}).")
+    if older["netAbs"] <= 0:
+        reasons.append(f"Older 70% is not profitable ({older['netAbs']:+.2f}).")
+    if newer["netAbs"] <= 0:
+        reasons.append(f"Newest 30% is not profitable ({newer['netAbs']:+.2f}).")
+    pf_ok = newer["profitFactorInfinite"] or (newer["profitFactor"] is not None and newer["profitFactor"] >= BACKTEST_MIN_PROFIT_FACTOR)
+    if not pf_ok:
+        pf_display = f"{newer['profitFactor']:.2f}" if newer["profitFactor"] is not None else "0.00"
+        reasons.append(f"Newest 30% profit factor is {pf_display} (need at least {BACKTEST_MIN_PROFIT_FACTOR:.1f}).")
+    if newer["maxDdPct"] > BACKTEST_MAX_DD_PCT:
+        reasons.append(f"Newest 30% max drawdown is {newer['maxDdPct']:.2f}% (max {BACKTEST_MAX_DD_PCT:.0f}%).")
+
+    if not reasons:
+        status = "PASSED"
+        passed = True
+    elif not_enough_data:
+        status = "NOT_ENOUGH_DATA"
+        passed = False
+    else:
+        status = "FAILED"
+        passed = False
+
+    return {
+        "strategyId": strategy_id,
+        "strategyName": STRATEGY_NAME_BY_ID.get(strategy_id, strategy_id),
+        "symbol": symbol,
+        "status": status,
+        "passed": passed,
+        "reasons": reasons,
+        "older": older,
+        "newer": newer,
+        "equity": round(initial_equity, 2),
+        "h1Bars": h1_count,
+        "h4Bars": h4_count,
+        "m15Bars": m15_count,
+        "testedAt": tested_at,
+        "expiresAt": expires_at,
+        "configHash": config_hash,
+        "note": "Historical high-impact news timestamps are unavailable from MT5; news filter is not applied in backtests.",
+    }
+
+
+def _run_intraday_segment(
+    strategy_id: str,
+    label: str,
+    m15_bars: list[dict[str, Any]],
+    start_idx: int,
+    end_idx: int,
+    *,
+    symbol: str,
+    initial_equity: float,
+    point: float,
+    tick_value: float,
+    tick_size: float,
+    contract_size: float,
+    volume_min: float,
+    volume_max: float,
+    volume_step: float,
+    swap_long: float,
+    swap_short: float,
+    swap_mode: int,
+    slippage_points: float,
+    commission_per_lot: float,
+    m15_atr: list[float],
+    m15_adx: list[float],
+    m15_rsi: list[float],
+    m15_bb_mid: list[float],
+    m15_bb_upper: list[float],
+    m15_bb_lower: list[float],
+    m15_ema20: list[float],
+    h1_bars: list[dict[str, Any]],
+    h1_ema_fast: list[float],
+    h1_ema_slow: list[float],
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any] | None:
+    """Run one chronological M15 segment for strategies B, C, or D (next-bar open, no look-ahead)."""
+    value_per_price_unit_per_lot = (tick_value / tick_size) if tick_size > 0 else 0.0
+    equity = initial_equity
+    peak_equity = initial_equity
+    max_dd_abs = 0.0
+    max_dd_pct = 0.0
+    halted_by_dd = False
+    trades: list[dict[str, Any]] = []
+    skipped_risk = 0
+    skipped_spread = 0
+    skipped_daily_loss = 0
+    skipped_daily_trades = 0
+    skipped_peak_dd = 0
+    total_swap = 0.0
+    total_commission = 0.0
+
+    open_pos: dict[str, Any] | None = None
+    pending_entry: dict[str, Any] | None = None
+    pending_exit_reason: str | None = None
+
+    current_day: datetime.date | None = None
+    day_start_equity = initial_equity
+    trades_today = 0
+    lrb_high: float | None = None
+    lrb_low: float | None = None
+    lrb_traded_today = False
+    h1_ptr = -1
+    h1_count = len(h1_bars)
+
+    def record_equity(val: float) -> None:
+        nonlocal peak_equity, max_dd_abs, max_dd_pct, halted_by_dd
+        if val > peak_equity:
+            peak_equity = val
+        dd_abs = peak_equity - val
+        dd_pct = (dd_abs / peak_equity) if peak_equity > 0 else 0.0
+        if dd_abs > max_dd_abs:
+            max_dd_abs = dd_abs
+        if dd_pct > max_dd_pct:
+            max_dd_pct = dd_pct
+        if dd_pct >= MAX_PEAK_DRAWDOWN_PCT:
+            halted_by_dd = True
+
+    def close_position(exit_price: float, exit_time: int, reason: str, lot: float) -> None:
+        nonlocal equity, open_pos, total_commission
+        assert open_pos is not None
+        direction = 1.0 if open_pos["side"] == "Buy" else -1.0
+        gross = (exit_price - open_pos["entry_price"]) * direction * value_per_price_unit_per_lot * lot
+        comm = commission_per_lot * lot
+        swap_accrued = float(open_pos.get("swap", 0.0))
+        pnl = gross - comm + swap_accrued
+        total_commission += comm
+        equity += gross - comm
+        trades.append({
+            "side": open_pos["side"],
+            "entryTime": open_pos["entry_time"],
+            "exitTime": exit_time,
+            "pnl": pnl,
+            "swap": swap_accrued,
+            "reason": reason,
+        })
+        open_pos = None
+        record_equity(equity)
+
+    for i in range(start_idx, end_idx):
+        if cancel_event is not None and cancel_event.is_set():
+            return None
+        bar = m15_bars[i]
+        bar_time = int(bar["time"])
+        bar_dt = datetime.fromtimestamp(bar_time, tz=timezone.utc)
+        bar_date = bar_dt.date()
+        hour = bar_dt.hour
+        if current_day is None:
+            current_day = bar_date
+            day_start_equity = equity
+            trades_today = 0
+        elif bar_date != current_day:
+            days_elapsed = max(1, (bar_date - current_day).days)
+            if open_pos is not None:
+                swap_delta = _compute_daily_swap(
+                    side=open_pos["side"], lot=open_pos["lot"], price=float(bar["open"]),
+                    swap_long=swap_long, swap_short=swap_short, swap_mode=swap_mode,
+                    point=point, value_per_price_unit_per_lot=value_per_price_unit_per_lot,
+                    contract_size=contract_size, days=days_elapsed,
+                )
+                open_pos["swap"] = float(open_pos.get("swap", 0.0)) + swap_delta
+                total_swap += swap_delta
+                equity += swap_delta
+                record_equity(equity)
+            current_day = bar_date
+            day_start_equity = equity
+            trades_today = 0
+            lrb_high = None
+            lrb_low = None
+            lrb_traded_today = False
+
+        spread_pts = float(bar["spread"])
+        spread_price = spread_pts * point
+        half_spread = spread_price / 2.0
+        slip_price = slippage_points * point
+
+        # 1) Execute pending exit at OPEN of bar i (no look-ahead).
+        if pending_exit_reason is not None and open_pos is not None:
+            exit_price = bar["open"] - half_spread - slip_price if open_pos["side"] == "Buy" else bar["open"] + half_spread + slip_price
+            close_position(exit_price, bar_time, pending_exit_reason, open_pos["lot"])
+            pending_exit_reason = None
+
+        # 2) Execute pending entry at OPEN of bar i (no look-ahead).
+        if pending_entry is not None and open_pos is None:
+            side = pending_entry["side"]
+            sl_dist = pending_entry["sl_dist"]
+            tp_dist = pending_entry["tp_dist"]
+            spread_ok, _pts, _pct, _reason = _check_spread_allowed(symbol, spread_price, point, sl_dist)
+            if not spread_ok:
+                skipped_spread += 1
+            elif halted_by_dd:
+                skipped_peak_dd += 1
+            elif day_start_equity > 0 and (day_start_equity - equity) / day_start_equity >= MAX_DAILY_LOSS_PCT:
+                skipped_daily_loss += 1
+            elif trades_today >= MAX_TRADES_PER_DAY:
+                skipped_daily_trades += 1
+            else:
+                lot, _risk, _skip = _calculate_order_size(
+                    equity=equity, sl_dist=sl_dist, spread_points=spread_pts,
+                    point=point, tick_value=tick_value, tick_size=tick_size,
+                    volume_min=volume_min, volume_max=volume_max, volume_step=volume_step,
+                    slippage_points=slippage_points, commission_per_lot=commission_per_lot,
+                )
+                if lot <= 0:
+                    skipped_risk += 1
+                else:
+                    if side == "Buy":
+                        entry_price = bar["open"] + half_spread + slip_price
+                        sl_price = entry_price - sl_dist
+                        tp_price = (entry_price + tp_dist) if tp_dist is not None else None
+                    else:
+                        entry_price = bar["open"] - half_spread - slip_price
+                        sl_price = entry_price + sl_dist
+                        tp_price = (entry_price - tp_dist) if tp_dist is not None else None
+                    open_pos = {
+                        "side": side, "entry_time": bar_time, "entry_price": entry_price,
+                        "sl": sl_price, "tp": tp_price, "lot": lot, "swap": 0.0,
+                    }
+                    trades_today += 1
+                    if strategy_id == STRATEGY_LONDON_RANGE:
+                        lrb_traded_today = True
+            pending_entry = None
+
+        # 3) Check intrabar SL / TP (conservative: SL first on ties).
+        if open_pos is not None:
+            if open_pos["side"] == "Buy":
+                low_bid = bar["low"] - half_spread
+                high_bid = bar["high"] - half_spread
+                if low_bid <= open_pos["sl"]:
+                    close_position(open_pos["sl"] - slip_price, bar_time, "SL", open_pos["lot"])
+                elif open_pos["tp"] is not None and high_bid >= open_pos["tp"]:
+                    close_position(open_pos["tp"], bar_time, "TP", open_pos["lot"])
+            else:
+                high_ask = bar["high"] + half_spread
+                low_ask = bar["low"] + half_spread
+                if high_ask >= open_pos["sl"]:
+                    close_position(open_pos["sl"] + slip_price, bar_time, "SL", open_pos["lot"])
+                elif open_pos["tp"] is not None and low_ask <= open_pos["tp"]:
+                    close_position(open_pos["tp"], bar_time, "TP", open_pos["lot"])
+
+        # Track 06:00-08:00 UTC range using closed M15 bars.
+        if LRB_RANGE_START_HOUR <= hour < LRB_RANGE_END_HOUR:
+            h_val = float(bar["high"])
+            l_val = float(bar["low"])
+            lrb_high = h_val if lrb_high is None else max(lrb_high, h_val)
+            lrb_low = l_val if lrb_low is None else min(lrb_low, l_val)
+
+        # Advance strictly closed H1 pointer relative to close of M15 bar i.
+        m15_close_time = bar_time + M15_SECONDS
+        while h1_ptr + 1 < h1_count and (int(h1_bars[h1_ptr + 1]["time"]) + H1_SECONDS) <= m15_close_time:
+            h1_ptr += 1
+
+        if i + 1 >= end_idx:
+            continue
+
+        # Close by 17:00 UTC for B, C, and D (or weekend).
+        must_close = (hour >= INTRADAY_CLOSE_HOUR) or (bar_dt.weekday() == 4 and hour >= INTRADAY_CLOSE_HOUR)
+        if open_pos is not None:
+            if must_close:
+                pending_exit_reason = "SessionClose"
+                continue
+            if strategy_id == STRATEGY_RANGE_REVERSION:
+                rr_sig = evaluate_range_reversion_signal(
+                    bar_close=float(bar["close"]),
+                    adx=m15_adx[i], rsi=m15_rsi[i],
+                    bb_mid=m15_bb_mid[i], bb_upper=m15_bb_upper[i], bb_lower=m15_bb_lower[i],
+                )
+                if open_pos["side"] == "Buy" and rr_sig["exitLong"]:
+                    pending_exit_reason = "BBMid"
+                elif open_pos["side"] == "Sell" and rr_sig["exitShort"]:
+                    pending_exit_reason = "BBMid"
+            continue
+
+        if not (INTRADAY_ENTRY_START_HOUR <= hour < INTRADAY_ENTRY_END_HOUR):
+            continue
+
+        if strategy_id == STRATEGY_LONDON_RANGE:
+            side = evaluate_london_range_signal(
+                bar_close=float(bar["close"]),
+                range_high=lrb_high, range_low=lrb_low,
+                hour_utc=hour, already_traded_today=lrb_traded_today,
+            )
+            if side is not None and lrb_high is not None and lrb_low is not None:
+                sl_dist = lrb_high - lrb_low
+                if sl_dist > 0:
+                    pending_entry = {"side": side, "sl_dist": sl_dist, "tp_dist": sl_dist * LRB_RR}
+        elif strategy_id == STRATEGY_RANGE_REVERSION:
+            atr = m15_atr[i]
+            if not (math.isfinite(atr) and atr > 0):
+                continue
+            rr_sig = evaluate_range_reversion_signal(
+                bar_close=float(bar["close"]),
+                adx=m15_adx[i], rsi=m15_rsi[i],
+                bb_mid=m15_bb_mid[i], bb_upper=m15_bb_upper[i], bb_lower=m15_bb_lower[i],
+            )
+            if rr_sig["entry"] is not None:
+                pending_entry = {"side": rr_sig["entry"], "sl_dist": atr * RR_SL_ATR_MULT, "tp_dist": None}
+        elif strategy_id == STRATEGY_TREND_PULLBACK:
+            atr = m15_atr[i]
+            if not (math.isfinite(atr) and atr > 0):
+                continue
+            h1_fast = h1_ema_fast[h1_ptr] if h1_ptr >= TPB_H1_EMA_SLOW else math.nan
+            h1_slow = h1_ema_slow[h1_ptr] if h1_ptr >= TPB_H1_EMA_SLOW else math.nan
+            side = evaluate_trend_pullback_signal(
+                h1_fast=h1_fast, h1_slow=h1_slow,
+                m15_low=float(bar["low"]), m15_high=float(bar["high"]),
+                m15_close=float(bar["close"]), m15_ema20=m15_ema20[i],
+            )
+            if side is not None:
+                sl_dist = atr * TPB_SL_ATR_MULT
+                pending_entry = {"side": side, "sl_dist": sl_dist, "tp_dist": sl_dist * TPB_RR}
+
+    if open_pos is not None:
+        last_bar = m15_bars[end_idx - 1]
+        half_spread = (float(last_bar["spread"]) * point) / 2.0
+        exit_price = last_bar["close"] - half_spread if open_pos["side"] == "Buy" else last_bar["close"] + half_spread
+        close_position(exit_price, int(last_bar["time"]), "EndOfTest", open_pos["lot"])
+
+    count = len(trades)
+    wins = [t for t in trades if t["pnl"] > 0]
+    losses = [t for t in trades if t["pnl"] < 0]
+    gross_win = sum(t["pnl"] for t in wins)
+    gross_loss = abs(sum(t["pnl"] for t in losses))
+    net = equity - initial_equity
+    pf: float | None = round(gross_win / gross_loss, 2) if gross_loss > 0 else (None if gross_win > 0 else 0.0)
+    total_skipped = skipped_risk + skipped_spread + skipped_daily_loss + skipped_daily_trades + skipped_peak_dd
+    return {
+        "label": label,
+        "start": datetime.fromtimestamp(int(m15_bars[start_idx]["time"]), tz=timezone.utc).strftime("%Y-%m-%d"),
+        "end": datetime.fromtimestamp(int(m15_bars[end_idx - 1]["time"]), tz=timezone.utc).strftime("%Y-%m-%d"),
+        "startEquity": round(initial_equity, 2),
+        "endEquity": round(equity, 2),
+        "trades": count,
+        "wins": len(wins),
+        "losses": len(losses),
+        "winRatePct": round((len(wins) / count * 100.0) if count else 0.0, 2),
+        "profitFactor": pf,
+        "profitFactorInfinite": gross_loss == 0 and gross_win > 0,
+        "netAbs": round(net, 2),
+        "netPct": round((net / initial_equity * 100.0) if initial_equity > 0 else 0.0, 2),
+        "maxDdAbs": round(max_dd_abs, 2),
+        "maxDdPct": round(max_dd_pct * 100.0, 2),
+        "skipped": total_skipped,
+        "skippedRisk": skipped_risk,
+        "skippedSpread": skipped_spread,
+        "skippedDailyLoss": skipped_daily_loss,
+        "skippedDailyTrades": skipped_daily_trades,
+        "skippedPeakDd": skipped_peak_dd,
+        "haltedByDd": halted_by_dd,
+        "totalSwap": round(total_swap, 2),
+        "totalCommission": round(total_commission, 2),
+    }
+
+
+def select_best_strategy_from_older(strategies: dict[str, dict[str, Any]]) -> str | None:
+    """Select the single best strategy using ONLY the older 70% segment (never newest 30%)."""
+    best_id: str | None = None
+    best_net = 0.0
+    for sid in VALID_STRATEGIES:
+        res = strategies.get(sid)
+        if not isinstance(res, dict):
+            continue
+        older = res.get("older")
+        if not isinstance(older, dict):
+            continue
+        net_abs = _safe_float(older.get("netAbs"), -math.inf)
+        trades = int(older.get("trades", 0) or 0)
+        if trades > 0 and net_abs > best_net:
+            best_net = net_abs
+            best_id = sid
+    return best_id
+
+
+def run_all_strategies_backtest(
+    *,
+    symbol: str,
+    h1_bars: list[dict[str, Any]],
+    h4_bars: list[dict[str, Any]],
+    m15_bars: list[dict[str, Any]],
+    info,
+    initial_equity: float,
+    now: float,
+    slippage_points: float = SLIPPAGE_POINTS,
+    commission_per_lot: float = COMMISSION_PER_LOT,
+    cancel_event: threading.Event | None = None,
+    progress_cb: Callable[[float, str], None] | None = None,
+) -> dict[str, Any] | None:
+    """Run all 4 strategies; pick best by older 70% ONLY, then verify that choice on newest 30%."""
+    tested_at = int(now)
+    expires_at = tested_at + BACKTEST_PASS_TTL_SECONDS
+    strategies: dict[str, dict[str, Any]] = {}
+
+    if progress_cb:
+        progress_cb(5.0, "Running A: Trend Breakout")
+    res_a = run_trend_breakout_backtest(
+        symbol=symbol,
+        h1_bars=h1_bars,
+        h4_bars=h4_bars,
+        info=info,
+        initial_equity=initial_equity,
+        now=now,
+        slippage_points=slippage_points,
+        commission_per_lot=commission_per_lot,
+        cancel_event=cancel_event,
+    )
+    if res_a is None:
+        return None
+    res_a["strategyId"] = STRATEGY_TREND_BREAKOUT
+    res_a["strategyName"] = STRATEGY_NAME_BY_ID[STRATEGY_TREND_BREAKOUT]
+    res_a["m15Bars"] = len(m15_bars)
+    strategies[STRATEGY_TREND_BREAKOUT] = res_a
+
+    m15_sorted = sorted(m15_bars, key=lambda b: int(b["time"]))
+    h1_sorted = sorted(h1_bars, key=lambda b: int(b["time"]))
+    intraday_ids = (STRATEGY_LONDON_RANGE, STRATEGY_RANGE_REVERSION, STRATEGY_TREND_PULLBACK)
+
+    if len(m15_sorted) < BACKTEST_MIN_M15_BARS:
+        for sid in intraday_ids:
+            strategies[sid] = {
+                "strategyId": sid,
+                "strategyName": STRATEGY_NAME_BY_ID[sid],
+                "symbol": symbol,
+                "status": "NOT_ENOUGH_DATA",
+                "passed": False,
+                "reasons": [f"Insufficient M15 history ({len(m15_sorted)} bars; need at least {BACKTEST_MIN_M15_BARS})."],
+                "older": None,
+                "newer": None,
+                "equity": round(initial_equity, 2),
+                "h1Bars": len(h1_sorted),
+                "h4Bars": len(h4_bars),
+                "m15Bars": len(m15_sorted),
+                "testedAt": tested_at,
+                "expiresAt": expires_at,
+                "configHash": _backtest_config_hash(symbol, info, sid),
+                "note": "Historical high-impact news timestamps are unavailable from MT5; news filter is not applied in backtests.",
+            }
+    else:
+        closes = [float(b["close"]) for b in m15_sorted]
+        m15_atr = _compute_atr_aligned(m15_sorted, ATR_PERIOD)
+        m15_adx = _compute_adx_aligned(m15_sorted, RR_ADX_PERIOD)
+        m15_rsi = _compute_rsi_aligned(closes, RR_RSI_PERIOD)
+        m15_bb_mid, m15_bb_upper, m15_bb_lower = _compute_bollinger_aligned(closes, RR_BB_PERIOD, RR_BB_STD)
+        m15_ema20 = _compute_ema_aligned(closes, TPB_M15_EMA)
+        h1_fast = _compute_ema_aligned([float(b["close"]) for b in h1_sorted], TPB_H1_EMA_FAST)
+        h1_slow = _compute_ema_aligned([float(b["close"]) for b in h1_sorted], TPB_H1_EMA_SLOW)
+
+        warmup_start = max(RR_BB_PERIOD, 2 * RR_ADX_PERIOD + 1, TPB_M15_EMA, ATR_PERIOD) + 1
+        split_idx = warmup_start + int((len(m15_sorted) - warmup_start) * 0.70)
+
+        common = dict(
+            symbol=symbol,
+            initial_equity=initial_equity,
+            point=_safe_float(getattr(info, "point", 0.0)),
+            tick_value=_safe_float(getattr(info, "trade_tick_value", 0.0)),
+            tick_size=_safe_float(getattr(info, "trade_tick_size", 0.0)),
+            contract_size=_safe_float(getattr(info, "trade_contract_size", 0.0)),
+            volume_min=_safe_float(getattr(info, "volume_min", 0.01), 0.01),
+            volume_max=_safe_float(getattr(info, "volume_max", MAX_LOT_SIZE), MAX_LOT_SIZE),
+            volume_step=_safe_float(getattr(info, "volume_step", 0.01), 0.01),
+            swap_long=_safe_float(getattr(info, "swap_long", 0.0), 0.0),
+            swap_short=_safe_float(getattr(info, "swap_short", 0.0), 0.0),
+            swap_mode=int(getattr(info, "swap_mode", 0) or 0),
+            slippage_points=slippage_points,
+            commission_per_lot=commission_per_lot,
+            m15_atr=m15_atr,
+            m15_adx=m15_adx,
+            m15_rsi=m15_rsi,
+            m15_bb_mid=m15_bb_mid,
+            m15_bb_upper=m15_bb_upper,
+            m15_bb_lower=m15_bb_lower,
+            m15_ema20=m15_ema20,
+            h1_bars=h1_sorted,
+            h1_ema_fast=h1_fast,
+            h1_ema_slow=h1_slow,
+            cancel_event=cancel_event,
+        )
+
+        progress_marks = {
+            STRATEGY_LONDON_RANGE: (30.0, "Running B: London Range Breakout"),
+            STRATEGY_RANGE_REVERSION: (55.0, "Running C: Range Reversion"),
+            STRATEGY_TREND_PULLBACK: (80.0, "Running D: Trend Pullback"),
+        }
+        for sid in intraday_ids:
+            pct, stage = progress_marks[sid]
+            if progress_cb:
+                progress_cb(pct, stage)
+            older = _run_intraday_segment(sid, "Older 70%", m15_sorted, warmup_start, split_idx, **common)
+            if older is None:
+                return None
+            newer = _run_intraday_segment(sid, "Newest 30%", m15_sorted, split_idx, len(m15_sorted), **common)
+            if newer is None:
+                return None
+            strategies[sid] = _finalize_strategy_result(
+                strategy_id=sid,
+                symbol=symbol,
+                older=older,
+                newer=newer,
+                initial_equity=initial_equity,
+                h1_count=len(h1_sorted),
+                h4_count=len(h4_bars),
+                m15_count=len(m15_sorted),
+                tested_at=tested_at,
+                expires_at=expires_at,
+                config_hash=_backtest_config_hash(symbol, info, sid),
+            )
+
+    # STRICT out-of-sample selection: choose ONLY from older 70%, then check newest 30%.
+    selected_id = select_best_strategy_from_older(strategies)
+    recommended_id: str | None = None
+    if selected_id is not None and strategies[selected_id].get("passed"):
+        recommended_id = selected_id
+
+    if recommended_id is not None:
+        summary = f"Recommended: {STRATEGY_NAME_BY_ID[recommended_id]}"
+        top_status = "PASSED"
+        top_passed = True
+        top_reasons: list[str] = []
+    else:
+        summary = "No recommended strategy. Do not run the bot on this market."
+        top_status = (
+            strategies[selected_id]["status"]
+            if selected_id is not None
+            else (strategies[STRATEGY_TREND_BREAKOUT]["status"])
+        )
+        top_passed = False
+        top_reasons = (
+            [f"Best on older 70% ({STRATEGY_NAME_BY_ID[selected_id]}) failed newest 30% check."] + list(strategies[selected_id]["reasons"])
+            if selected_id is not None
+            else ["No strategy was profitable on the older 70% segment."]
+        )
+
+    if progress_cb:
+        progress_cb(100.0, "Complete")
+    chosen_ref = strategies.get(selected_id or STRATEGY_TREND_BREAKOUT, res_a)
+    return {
+        "symbol": symbol,
+        "status": top_status,
+        "passed": top_passed,
+        "reasons": top_reasons,
+        "selectedFromOlderId": selected_id,
+        "recommendedStrategyId": recommended_id,
+        "summary": summary,
+        "strategies": strategies,
+        # Mirror chosen strategy's segments at top level for compact card display.
+        "older": chosen_ref.get("older"),
+        "newer": chosen_ref.get("newer"),
+        "equity": round(initial_equity, 2),
+        "h1Bars": len(h1_sorted),
+        "h4Bars": len(h4_bars),
+        "m15Bars": len(m15_sorted),
+        "testedAt": tested_at,
+        "expiresAt": expires_at,
+        "configHash": chosen_ref.get("configHash", ""),
+        "note": "Historical high-impact news timestamps are unavailable from MT5; news filter is not applied in backtests.",
+    }
+
+
 class _BacktestManager:
     """Runs one background read-only backtest at a time with progress and cancel support."""
 
@@ -1928,7 +2778,7 @@ class _BacktestManager:
                 item["expired"] = now > expires_at
                 item["validPass"] = bool(entry.get("status") == "PASSED" and entry.get("passed") and not item["expired"])
                 results[sym] = item
-        return {"job": job, "results": results}
+        return {"job": job, "results": results, "strategyLibrary": list(STRATEGY_LIBRARY)}
 
     def _update_progress(self, job_id: str, progress: float, stage: str) -> None:
         with self._lock:
@@ -1954,6 +2804,12 @@ class _BacktestManager:
                         start_dt - timedelta(days=BACKTEST_H4_WARMUP_DAYS),
                         end_dt,
                     )
+                    m15_raw = self._mt5.copy_rates_range(
+                        symbol,
+                        getattr(self._mt5, "TIMEFRAME_M15", 15),
+                        start_dt,
+                        end_dt,
+                    )
                     equity = _safe_float(getattr(account, "equity", 0.0), 0.0)
                     default_spread = int(getattr(info, "spread", 0) or 0)
                     h1_bars = [] if h1_raw is None else [
@@ -1977,6 +2833,17 @@ class _BacktestManager:
                         }
                         for b in h4_raw
                     ]
+                    m15_bars = [] if m15_raw is None else [
+                        {
+                            "time": int(b["time"]),
+                            "open": float(b["open"]),
+                            "high": float(b["high"]),
+                            "low": float(b["low"]),
+                            "close": float(b["close"]),
+                            "spread": int(b["spread"]) if int(b["spread"]) > 0 else default_spread,
+                        }
+                        for b in m15_raw
+                    ]
                     # Snapshot plain attributes so simulation runs lock-free.
                     info_snap = argparse.Namespace(
                         point=_safe_float(getattr(info, "point", 0.0)),
@@ -1990,7 +2857,7 @@ class _BacktestManager:
                         swap_short=_safe_float(getattr(info, "swap_short", 0.0), 0.0),
                         swap_mode=int(getattr(info, "swap_mode", 0) or 0),
                     )
-                    return {"info": info_snap, "equity": equity, "h1": h1_bars, "h4": h4_bars}
+                    return {"info": info_snap, "equity": equity, "h1": h1_bars, "h4": h4_bars, "m15": m15_bars}
 
                 fetched = verify_account(self._mt5, login, server, fetch)
 
@@ -2007,10 +2874,11 @@ class _BacktestManager:
                         self._job.update({"status": "failed", "error": str(err_msg), "stage": "Failed", "finishedAt": int(self._now_fn())})
                 return
 
-            result = run_trend_breakout_backtest(
+            result = run_all_strategies_backtest(
                 symbol=symbol,
                 h1_bars=fetched["h1"],
                 h4_bars=fetched["h4"],
+                m15_bars=fetched["m15"],
                 info=fetched["info"],
                 initial_equity=fetched["equity"],
                 now=self._now_fn(),
@@ -2950,6 +3818,7 @@ def _read_demo_state_inner(
     demo_symbol: str,
     now: float,
     bot_snapshot: dict[str, Any] | None = None,
+    active_strategy: str = STRATEGY_TREND_BREAKOUT,
     account_key: str = "",
     backtest_store: dict[str, Any] | None = None,
     news_provider: Callable[[float], dict[str, Any]] | None = None,
@@ -3028,7 +3897,7 @@ def _read_demo_state_inner(
         risk_skip_reason = "Insufficient H1 candles for ATR stop calculation."
 
     bt_ok, _bt_entry, bt_reason = (
-        _evaluate_saved_backtest(backtest_store, account_key, demo_symbol, info=info, now=now)
+        _evaluate_saved_backtest(backtest_store, account_key, demo_symbol, info=info, now=now, strategy_id=active_strategy)
         if backtest_store is not None and account_key
         else (False, None, "No backtest has been run for this market yet.")
     )
@@ -3039,6 +3908,9 @@ def _read_demo_state_inner(
         "peakEquity": round(peak_val, 2),
         "peakDrawdownPct": round(peak_dd_pct * 100.0, 2),
         "symbol": demo_symbol,
+        "activeStrategy": active_strategy,
+        "activeStrategyName": STRATEGY_NAME_BY_ID.get(active_strategy, active_strategy),
+        "strategyLibrary": list(STRATEGY_LIBRARY),
         "backtested": bt_ok,
         "backtestReason": bt_reason,
         "lotSize": calc_lot if calc_lot > 0 else 0.0,
@@ -3130,6 +4002,7 @@ def create_bridge(
     )
     terminal_lock = Lock()
     symbol_state = {"current": demo_symbol}
+    strategy_state = {"current": STRATEGY_TREND_BREAKOUT}
     backtest_manager = _BacktestManager(
         mt5,
         terminal_lock=terminal_lock,
@@ -3311,6 +4184,7 @@ def create_bridge(
                 demo_symbol=symbol_state["current"],
                 now=now,
                 bot_snapshot=bot.snapshot(),
+                active_strategy=strategy_state["current"],
                 account_key=key,
                 backtest_store=bt_store,
                 news_provider=news_provider,
@@ -3378,6 +4252,49 @@ def create_bridge(
         return backtest_manager.cancel()
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False))
+    def set_demo_strategy(login: str, server: str, strategy_id: str) -> dict[str, Any]:
+        """Switch active bot strategy (bot stays stopped; requires stopped bot and no open bot position)."""
+        clean_login = login.strip()
+        clean_server = server.strip()
+        clean_strategy = strategy_id.strip()
+        if clean_strategy not in VALID_STRATEGIES:
+            return {"status": "invalid_strategy", "message": f"Unknown strategy '{clean_strategy}'."}
+        if bot.snapshot()["running"]:
+            return {"status": "bot_running", "message": "Stop the bot before switching strategies."}
+
+        def apply_strategy(account):
+            if account.trade_mode != mt5.ACCOUNT_TRADE_MODE_DEMO:
+                return {"status": "demo_only", "message": "Strategy switching for trading is only allowed on DEMO accounts."}
+            open_positions = mt5.positions_get() or ()
+            if any(int(getattr(p, "magic", 0)) == BOT_MAGIC for p in open_positions):
+                return {"status": "position_open", "message": "Close the open bot position before switching strategies."}
+            current_sym = symbol_state["current"]
+            info = _get_symbol_for_trading(mt5, current_sym)
+            with backtest_store_lock:
+                bt_store = load_backtest_store(resolved_backtest_store)
+            bt_ok, _bt_entry, bt_reason = _evaluate_saved_backtest(
+                bt_store, _account_key(clean_server, clean_login), current_sym,
+                info=info, now=now_fn(), strategy_id=clean_strategy,
+            )
+            strategy_state["current"] = clean_strategy
+            name = STRATEGY_NAME_BY_ID[clean_strategy]
+            return {
+                "status": "ok",
+                "strategyId": clean_strategy,
+                "strategyName": name,
+                "symbol": current_sym,
+                "backtested": bt_ok,
+                "message": (
+                    f"Active strategy set to {name} for {current_sym}. Bot remains stopped."
+                    if bt_ok
+                    else f"Active strategy set to {name} for {current_sym} ({bt_reason or 'Not passing'} — bot cannot start on it)."
+                ),
+            }
+
+        with terminal_lock:
+            return verify_account(mt5, clean_login, clean_server, apply_strategy)
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False))
     def set_demo_symbol(login: str, server: str, symbol: str) -> dict[str, Any]:
         """Switch active symbol when bot is stopped and no bot position is open."""
         clean_login = login.strip()
@@ -3400,7 +4317,8 @@ def create_bridge(
             with backtest_store_lock:
                 bt_store = load_backtest_store(resolved_backtest_store)
             bt_ok, _bt_entry, bt_reason = _evaluate_saved_backtest(
-                bt_store, _account_key(clean_server, clean_login), clean_symbol, info=info, now=now_fn(),
+                bt_store, _account_key(clean_server, clean_login), clean_symbol,
+                info=info, now=now_fn(), strategy_id=strategy_state["current"],
             )
             symbol_state["current"] = clean_symbol
             bot._demo_symbol = clean_symbol
@@ -3476,16 +4394,19 @@ def create_bridge(
             if account.trade_mode != mt5.ACCOUNT_TRADE_MODE_DEMO:
                 return {"status": "demo_only", "message": "The bot runs only on MT5 DEMO accounts."}
             current_sym = symbol_state["current"]
+            current_strat = strategy_state["current"]
             info = _get_symbol_for_trading(mt5, current_sym)
             with backtest_store_lock:
                 bt_store = load_backtest_store(resolved_backtest_store)
             bt_ok, _bt_entry, bt_reason = _evaluate_saved_backtest(
-                bt_store, _account_key(clean_server, clean_login), current_sym, info=info, now=now_fn(),
+                bt_store, _account_key(clean_server, clean_login), current_sym,
+                info=info, now=now_fn(), strategy_id=current_strat,
             )
             if not bt_ok:
+                strat_name = STRATEGY_NAME_BY_ID.get(current_strat, current_strat)
                 return {
                     "status": "not_backtested",
-                    "message": f"{current_sym} cannot start the bot: {bt_reason or 'No valid passing backtest found.'}",
+                    "message": f"{current_sym} ({strat_name}) cannot start the bot: {bt_reason or 'No valid passing backtest found.'}",
                 }
             return bot.start(clean_login, clean_server)
 

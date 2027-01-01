@@ -60,8 +60,19 @@ export type DemoRiskPreview = {
   newsAllowed: boolean
   newsStatus: string
 }
+export type StrategyLibraryItem = {
+  id: string
+  code: string
+  name: string
+  timeframe: string
+  direction: string
+  rules: string
+  riskRules: string
+  label: string
+}
 export type DemoTradingState = {
   tradingEnabled: boolean; blocked: boolean; symbol: string; backtested: boolean; lotSize: number; magic: number
+  activeStrategy?: string; activeStrategyName?: string; strategyLibrary?: StrategyLibraryItem[]
   haltedByDrawdown: boolean; peakEquity: number; peakDrawdownPct: number
   positions: DemoPosition[]; botOpenPositions: number; tradesToday: number
   dailyStartEquity: number; dailyLossPct: number
@@ -160,17 +171,24 @@ export type BacktestSegmentSummary = {
 }
 export type BacktestResult = {
   symbol: string
+  strategyId?: string
+  strategyName?: string
   status: 'PASSED' | 'FAILED' | 'NOT_ENOUGH_DATA'
   passed: boolean
   validPass?: boolean
   expired?: boolean
   configChanged?: boolean
+  selectedFromOlderId?: string | null
+  recommendedStrategyId?: string | null
+  summary?: string
+  strategies?: Record<string, BacktestResult>
   reasons: string[]
   older: BacktestSegmentSummary | null
   newer: BacktestSegmentSummary | null
   equity: number
   h1Bars: number
   h4Bars: number
+  m15Bars?: number
   testedAt: number
   expiresAt: number
   configHash: string
@@ -190,6 +208,7 @@ export type BacktestJob = {
 export type BacktestStatusResponse = {
   job: BacktestJob
   results: Record<string, BacktestResult>
+  strategyLibrary?: StrategyLibraryItem[]
 }
 export type BridgeUpdateStatus = {
   state: 'unknown' | 'checking' | 'up_to_date' | 'outdated' | 'legacy' | 'updating' | 'error'
@@ -662,6 +681,14 @@ export function useMt5Connection() {
     return (result && typeof result === 'object' ? result : { status: 'unknown', message: 'Unexpected switch response.' }) as DemoActionResult
   }, [])
 
+  const setDemoStrategy = useCallback(async (strategyId: string): Promise<DemoActionResult & { strategyId?: string; strategyName?: string }> => {
+    const active = session.current
+    if (!active) throw new Error('Connect your MT5 account first.')
+    const { login, server, token, protocol } = active
+    const result = await callTool('set_demo_strategy', { login, server, strategy_id: strategyId }, token, AbortSignal.any([active.signal, AbortSignal.timeout(12000)]), protocol)
+    return (result && typeof result === 'object' ? result : { status: 'unknown', message: 'Unexpected strategy switch response.' }) as DemoActionResult & { strategyId?: string; strategyName?: string }
+  }, [])
+
   const startMarketBacktest = useCallback(async (symbol: string): Promise<DemoActionResult & { jobId?: string }> => {
     const active = session.current
     if (!active) throw new Error('Connect your MT5 account first.')
@@ -772,6 +799,7 @@ export function useMt5Connection() {
     getMarketRecommendations,
     listMt5Markets,
     setDemoSymbol,
+    setDemoStrategy,
     startMarketBacktest,
     getBacktestStatus,
     cancelBacktest,
@@ -842,7 +870,7 @@ export function Mt5ConnectedCard({ account, openSetup }: { account: Verified; op
   </section>
 }
 
-export function Mt5Setup({ connection, paired, savedAccount, bridgeStatus, connect, disconnect, forgetBrowser, checkBridgeUpdate, updateBridge }: Omit<ReturnType<typeof useMt5Connection>, 'readOverview' | 'readDemoState' | 'placeDemoOrder' | 'closeDemoPosition' | 'setDemoOrdersBlocked' | 'startDemoBot' | 'stopDemoBot' | 'resetDrawdownHalt' | 'getMarketRecommendations' | 'listMt5Markets' | 'setDemoSymbol' | 'startMarketBacktest' | 'getBacktestStatus' | 'cancelBacktest'>) {
+export function Mt5Setup({ connection, paired, savedAccount, bridgeStatus, connect, disconnect, forgetBrowser, checkBridgeUpdate, updateBridge }: Omit<ReturnType<typeof useMt5Connection>, 'readOverview' | 'readDemoState' | 'placeDemoOrder' | 'closeDemoPosition' | 'setDemoOrdersBlocked' | 'startDemoBot' | 'stopDemoBot' | 'resetDrawdownHalt' | 'getMarketRecommendations' | 'listMt5Markets' | 'setDemoSymbol' | 'setDemoStrategy' | 'startMarketBacktest' | 'getBacktestStatus' | 'cancelBacktest'>) {
   const [origin, setOrigin] = useState('')
   const [login, setLogin] = useState('')
   const [server, setServer] = useState('')

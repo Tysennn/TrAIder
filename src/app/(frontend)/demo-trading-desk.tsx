@@ -502,6 +502,7 @@ export default function DemoTradingDesk({
         <span>Last candle: <strong className="font-mono text-ink">{lastCandleText}</strong></span>
         <span>Next candle in: <strong className="font-mono text-ink">{nextCountdown}</strong></span>
         <span>Symbol: <strong className="text-ink">{state?.symbol ?? 'EURUSDm'}</strong>{connected && state && !state.backtested && <span className="ml-1.5 rounded bg-[#32281f] px-1.5 py-0.5 text-[10px] font-bold text-amber">Not backtested</span>}</span>
+        <span>Strategy: <strong className="text-ink">{state?.activeStrategyName ?? 'Trend Breakout'}</strong></span>
         <span>Calculated lot: <strong className="font-mono text-ink">{calcLot > 0 ? calcLot.toFixed(2) : 'Skipped'}</strong></span>
         <span>Money at risk: <strong className="font-mono text-ink">{moneyAtRisk > 0 ? `${moneyAtRisk.toFixed(2)} ${currency}` : '—'}</strong></span>
         <span>Bot open: <strong className="text-ink">{botOpenCount}/{maxOpen}</strong></span>

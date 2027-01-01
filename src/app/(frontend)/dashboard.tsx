@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { signOut } from './auth-actions'
 import DemoTradingDesk, { MarketRecommendationPanel, Mt5DealsSection, useDemoDeskData } from './demo-trading-desk'
 import KnowledgeBase from './knowledge-base'
-import { MarketSearchBar, MyMarketsSection } from './markets-browser'
+import { BacktestComparisonDialog, MarketSearchBar, MyMarketsSection } from './markets-browser'
 import { MarketSwitchConfirmDialog, type MarketSwitchGuards, type SwitchMarketRequest } from './use-market'
 import StrategyChat from './strategy-chat'
 import { useWorkspaceTheme, type Theme } from './workspace-theme'
@@ -469,6 +469,8 @@ export default function HomePage({ displayName }: { displayName?: string }) {
   const [backtestResults, setBacktestResults] = useState<Record<string, BacktestResult>>({})
   const [backtestQueue, setBacktestQueue] = useState<string[]>([])
   const [backtestNotice, setBacktestNotice] = useState('')
+  const [compareResult, setCompareResult] = useState<BacktestResult | null>(null)
+  const [strategyBusy, setStrategyBusy] = useState(false)
 
   const refreshBacktestStatus = useCallback(async (signal?: AbortSignal) => {
     if (!connected) return null
@@ -503,6 +505,9 @@ export default function HomePage({ displayName }: { displayName?: string }) {
     const timer = window.setInterval(() => {
       void refreshBacktestStatus(controller.signal).then((data) => {
         if (data && data.job.status === 'completed') {
+          if (data.job.result && backtestQueue.length === 0) {
+            setCompareResult(data.job.result)
+          }
           void desk.refresh(AbortSignal.timeout(10000))
           void desk.refreshRecs(AbortSignal.timeout(15000))
         }
@@ -557,6 +562,32 @@ export default function HomePage({ displayName }: { displayName?: string }) {
       await refreshBacktestStatus()
     } catch (error) {
       setBacktestNotice(error instanceof Error ? error.message : 'Failed to cancel backtest.')
+    }
+  }
+
+  async function handleUseStrategy(symbol: string, strategyId: string) {
+    setStrategyBusy(true)
+    setBacktestNotice('')
+    try {
+      if (activeBotSymbol && activeBotSymbol !== symbol) {
+        const symRes = await mt5.setDemoSymbol(symbol)
+        if (symRes.status !== 'ok') {
+          setBacktestNotice(symRes.message || `Could not switch symbol to ${symbol}.`)
+          return
+        }
+        setPair(symbol)
+      }
+      const res = await mt5.setDemoStrategy(strategyId)
+      setBacktestNotice(res.message || (res.status === 'ok' ? 'Active strategy updated. Bot stays stopped.' : `Could not switch strategy (${res.status}).`))
+      setCompareResult(null)
+      await Promise.all([
+        desk.refresh(AbortSignal.timeout(10000)),
+        desk.refreshRecs(AbortSignal.timeout(15000)),
+      ])
+    } catch (error) {
+      setBacktestNotice(error instanceof Error ? error.message : 'Failed to switch strategy.')
+    } finally {
+      setStrategyBusy(false)
     }
   }
   const switchGuards: MarketSwitchGuards = {
@@ -752,7 +783,7 @@ export default function HomePage({ displayName }: { displayName?: string }) {
           </div>
           {connected && <PerformanceCards data={performance} message={mt5Message}/>}
         </div>}
-        {view === 'Knowledge Base' && <KnowledgeBase selectedPair={(demoPair ?? 'EUR/USD') as ScopePair} availablePairs={marketSymbols}/>}
+        {view === 'Knowledge Base' && <KnowledgeBase selectedPair={(demoPair ?? 'EUR/USD') as ScopePair} availablePairs={marketSymbols} backtestResults={backtestResults}/>}
         {view === 'Strategy Chat' && <StrategyChat selectedPair={(demoPair ?? 'EUR/USD') as ScopePair} selectedPeriod={period} availablePairs={marketSymbols}/>}
         {view === 'Decision Log' && <div className="grid gap-4">
           <DecisionLog rows={rows} filter={filter} setFilter={setFilter} full onExpand={linkToLog} loading={loading} error={error} now={now}/>
@@ -799,6 +830,15 @@ export default function HomePage({ displayName }: { displayName?: string }) {
             onRunBacktest={(sym) => { setBacktestQueue([]); void runSingleBacktest(sym) }}
             onRunBacktestAll={runBacktestAll}
             onCancelBacktest={() => void handleCancelBacktest()}
+            onCompareResult={(res) => setCompareResult(res)}
+          />
+          <BacktestComparisonDialog
+            result={compareResult}
+            activeStrategyId={desk.state?.activeStrategy}
+            switchGuards={switchGuards}
+            busy={strategyBusy}
+            onUseStrategy={(sym, sid) => void handleUseStrategy(sym, sid)}
+            onClose={() => setCompareResult(null)}
           />
           <MarketSwitchConfirmDialog
             request={switchRequest}

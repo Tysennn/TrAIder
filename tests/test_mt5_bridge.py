@@ -1447,8 +1447,8 @@ class SharedSpreadRuleTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_bridge_version_bumped_to_2_5_0(self):
-        self.assertEqual(bridge["BRIDGE_VERSION"], "2.5.0")
+    def test_bridge_version_bumped_to_2_6_0(self):
+        self.assertEqual(bridge["BRIDGE_VERSION"], "2.6.0")
 
     def test_check_spread_allowed_helper_rules(self):
         fn = bridge["_check_spread_allowed"]
@@ -1735,6 +1735,147 @@ class BacktestEngineTests(unittest.TestCase):
             point=0.00001, value_per_price_unit_per_lot=100000.0, contract_size=100000.0, days=1,
         )
         self.assertAlmostEqual(ccy_swap, 0.3)
+
+
+class StrategyLibraryTests(unittest.TestCase):
+    LOGIN = "12345678"
+    SERVER = "Exness-MT5Trial"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = Path(self.tmp.name) / "paired.json"
+        self.demo_state = Path(self.tmp.name) / "demo.json"
+        self.bt_store = Path(self.tmp.name) / "backtests.json"
+        self.now = 1767268800.0
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_library_has_four_strategies_labeled_unproven(self):
+        lib = bridge["STRATEGY_LIBRARY"]
+        self.assertEqual(len(lib), 4)
+        self.assertEqual(
+            [s["id"] for s in lib],
+            ["trend_breakout", "london_range_breakout", "range_reversion", "trend_pullback"],
+        )
+        for s in lib:
+            self.assertEqual(s["label"], "Unproven until tested")
+
+    def test_signal_rules_for_b_c_d_and_no_lookahead(self):
+        # B. London Range Breakout
+        lrb = bridge["evaluate_london_range_signal"]
+        self.assertEqual(lrb(bar_close=1.1050, range_high=1.1040, range_low=1.1010, hour_utc=9, already_traded_today=False), "Buy")
+        self.assertEqual(lrb(bar_close=1.1000, range_high=1.1040, range_low=1.1010, hour_utc=9, already_traded_today=False), "Sell")
+        self.assertIsNone(lrb(bar_close=1.1050, range_high=1.1040, range_low=1.1010, hour_utc=12, already_traded_today=False))
+        self.assertIsNone(lrb(bar_close=1.1050, range_high=1.1040, range_low=1.1010, hour_utc=9, already_traded_today=True))
+
+        # C. Range Reversion
+        rr = bridge["evaluate_range_reversion_signal"]
+        self.assertEqual(rr(bar_close=1.090, adx=15.0, rsi=25.0, bb_mid=1.100, bb_upper=1.108, bb_lower=1.092)["entry"], "Buy")
+        self.assertEqual(rr(bar_close=1.110, adx=15.0, rsi=75.0, bb_mid=1.100, bb_upper=1.108, bb_lower=1.092)["entry"], "Sell")
+        # ADX >= 20 blocks entry
+        self.assertIsNone(rr(bar_close=1.090, adx=22.0, rsi=25.0, bb_mid=1.100, bb_upper=1.108, bb_lower=1.092)["entry"])
+        self.assertTrue(rr(bar_close=1.100, adx=25.0, rsi=50.0, bb_mid=1.100, bb_upper=1.108, bb_lower=1.092)["exitLong"])
+
+        # D. Trend Pullback
+        tpb = bridge["evaluate_trend_pullback_signal"]
+        self.assertEqual(tpb(h1_fast=1.12, h1_slow=1.10, m15_low=1.109, m15_high=1.115, m15_close=1.112, m15_ema20=1.110), "Buy")
+        self.assertEqual(tpb(h1_fast=1.08, h1_slow=1.10, m15_low=1.085, m15_high=1.091, m15_close=1.088, m15_ema20=1.090), "Sell")
+        self.assertIsNone(tpb(h1_fast=1.12, h1_slow=1.10, m15_low=1.111, m15_high=1.115, m15_close=1.112, m15_ema20=1.110))
+
+        # No look-ahead: mutating future bars does not change earlier aligned indicator values.
+        closes_a = [1.10 + 0.001 * i for i in range(40)]
+        closes_b = list(closes_a)
+        closes_b[35:] = [9.99] * 5
+        self.assertEqual(
+            bridge["_compute_rsi_aligned"](closes_a, 14)[:35],
+            bridge["_compute_rsi_aligned"](closes_b, 14)[:35],
+        )
+        self.assertEqual(
+            bridge["_compute_bollinger_aligned"](closes_a, 20, 2.0)[0][:35],
+            bridge["_compute_bollinger_aligned"](closes_b, 20, 2.0)[0][:35],
+        )
+        self.assertEqual(
+            bridge["_compute_ema_aligned"](closes_a, 20)[:35],
+            bridge["_compute_ema_aligned"](closes_b, 20)[:35],
+        )
+
+    def test_selects_best_using_older_70_only_never_newest_30(self):
+        strategies = {
+            # Huge newest 30%, but LOSES on older 70% -> must NOT be chosen.
+            "trend_breakout": {"older": {"trades": 50, "netAbs": -20.0}, "newer": {"trades": 40, "netAbs": 9999.0}, "passed": False},
+            # Modest profit on older 70%, but fails newest 30% -> still chosen by older 70%, so overall NO recommendation.
+            "london_range_breakout": {"older": {"trades": 50, "netAbs": 120.0}, "newer": {"trades": 40, "netAbs": -10.0}, "passed": False},
+            # Lower older 70% profit, even if newest 30% passed -> must NOT override older 70% winner.
+            "range_reversion": {"older": {"trades": 50, "netAbs": 40.0}, "newer": {"trades": 40, "netAbs": 200.0}, "passed": True},
+            "trend_pullback": {"older": {"trades": 50, "netAbs": 10.0}, "newer": {"trades": 40, "netAbs": 50.0}, "passed": True},
+        }
+        chosen = bridge["select_best_strategy_from_older"](strategies)
+        self.assertEqual(chosen, "london_range_breakout")
+
+    def test_set_demo_strategy_and_bot_requires_exact_strategy_pass(self):
+        mt5 = FakeMt5(equity=10000.0)
+        info = mt5.symbol_info("EURUSDm")
+        key = bridge["_account_key"](self.SERVER, self.LOGIN)
+        # Save a valid pass ONLY for trend_breakout (NOT london_range_breakout).
+        bridge["save_backtest_store"](self.bt_store, {
+            "accounts": {
+                key: {
+                    "EURUSDm": {
+                        "symbol": "EURUSDm",
+                        "strategies": {
+                            "trend_breakout": {
+                                "strategyId": "trend_breakout",
+                                "status": "PASSED",
+                                "passed": True,
+                                "reasons": [],
+                                "testedAt": int(self.now),
+                                "expiresAt": int(self.now) + bridge["BACKTEST_PASS_TTL_SECONDS"],
+                                "configHash": bridge["_backtest_config_hash"]("EURUSDm", info, "trend_breakout"),
+                            },
+                            "london_range_breakout": {
+                                "strategyId": "london_range_breakout",
+                                "status": "FAILED",
+                                "passed": False,
+                                "reasons": ["Newest 30% negative"],
+                                "testedAt": int(self.now),
+                                "expiresAt": int(self.now) + bridge["BACKTEST_PASS_TTL_SECONDS"],
+                                "configHash": bridge["_backtest_config_hash"]("EURUSDm", info, "london_range_breakout"),
+                            },
+                        },
+                    }
+                }
+            }
+        })
+        app = bridge["create_bridge"](
+            mt5, ORIGIN, allow_demo_trading=True,
+            store_path=self.store, demo_state_path=self.demo_state, backtest_store_path=self.bt_store,
+            news_provider=lambda now: {"updatedAt": now, "events": []},
+            now_fn=lambda: self.now,
+        )
+
+        # Switching to london_range_breakout succeeds with bot stopped, but bot CANNOT start on it.
+        sw = call_mcp_tool(app, "set_demo_strategy", {"login": self.LOGIN, "server": self.SERVER, "strategy_id": "london_range_breakout"})
+        self.assertEqual(sw["status"], "ok")
+        self.assertFalse(sw["backtested"])
+        self.assertFalse(app._bot.snapshot()["running"])
+
+        blocked = call_mcp_tool(app, "start_demo_bot", {"login": self.LOGIN, "server": self.SERVER})
+        self.assertEqual(blocked["status"], "not_backtested")
+        self.assertFalse(app._bot.snapshot()["running"])
+
+        # Switching back to passing trend_breakout allows starting the bot.
+        sw_ok = call_mcp_tool(app, "set_demo_strategy", {"login": self.LOGIN, "server": self.SERVER, "strategy_id": "trend_breakout"})
+        self.assertEqual(sw_ok["status"], "ok")
+        self.assertTrue(sw_ok["backtested"])
+        started = call_mcp_tool(app, "start_demo_bot", {"login": self.LOGIN, "server": self.SERVER})
+        self.assertEqual(started["status"], "ok")
+        call_mcp_tool(app, "stop_demo_bot", {"login": self.LOGIN, "server": self.SERVER})
+
+        # Refuse switching strategy while a bot position is open.
+        mt5.positions = [Row(ticket=99, symbol="EURUSDm", type=0, volume=0.01, magic=bridge["BOT_MAGIC"])]
+        refused = call_mcp_tool(app, "set_demo_strategy", {"login": self.LOGIN, "server": self.SERVER, "strategy_id": "range_reversion"})
+        self.assertEqual(refused["status"], "position_open")
 
 
 if __name__ == "__main__":

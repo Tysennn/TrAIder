@@ -269,6 +269,7 @@ export function MyMarketsSection({
   onRunBacktest,
   onRunBacktestAll,
   onCancelBacktest,
+  onCompareResult,
 }: {
   connected: boolean
   myMarkets: MyMarket[]
@@ -288,6 +289,7 @@ export function MyMarketsSection({
   onRunBacktest?: (symbol: string) => void
   onRunBacktestAll?: () => void
   onCancelBacktest?: () => void
+  onCompareResult?: (res: BacktestResult) => void
 }) {
   const [removeNotice, setRemoveNotice] = useState('')
   const [expandedSymbol, setExpandedSymbol] = useState<string | null>(null)
@@ -377,9 +379,13 @@ export function MyMarketsSection({
                 className={btn}
                 onClick={(event) => {
                   event.stopPropagation()
-                  setExpandedSymbol((prev) => (prev === item.symbol ? null : item.symbol))
+                  if (onCompareResult && bt.strategies) {
+                    onCompareResult(bt)
+                  } else {
+                    setExpandedSymbol((prev) => (prev === item.symbol ? null : item.symbol))
+                  }
                 }}
-              >{expandedSymbol === item.symbol ? 'Hide' : 'Results'}</button>}
+              >{bt.strategies ? 'Compare' : (expandedSymbol === item.symbol ? 'Hide' : 'Results')}</button>}
             </div>
             <UseMarketButton
               symbol={item.symbol}
@@ -416,10 +422,14 @@ export function MyMarketsSection({
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-display text-sm font-bold text-ink">{res.symbol}</span>
                   {badge && <span className={`rounded border px-1.5 py-0.5 text-[10px] font-bold ${badge.cls}`}>{badge.label}</span>}
+                  {res.summary && <span className="text-xs text-muted">{res.summary}</span>}
                 </div>
-                <span className="text-[11px] text-muted">
-                  Equity {res.equity.toFixed(2)} · {res.h1Bars} H1 / {res.h4Bars} H4 bars · {new Date(res.testedAt * 1000).toLocaleDateString()}
-                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  {res.strategies && onCompareResult && <button type="button" className={btn} onClick={() => onCompareResult(res)}>Compare all 4</button>}
+                  <span className="text-[11px] text-muted">
+                    Equity {res.equity.toFixed(2)} · {res.h1Bars} H1 / {res.h4Bars} H4 bars · {new Date(res.testedAt * 1000).toLocaleDateString()}
+                  </span>
+                </div>
               </div>
               {res.reasons.length > 0 && <ul className="mt-2 list-disc space-y-0.5 pl-4 text-xs text-amber">
                 {res.reasons.map((r) => <li key={r}>{r}</li>)}
@@ -435,4 +445,142 @@ export function MyMarketsSection({
       </div>
     </div>}
   </section>
+}
+
+export function BacktestComparisonDialog({
+  result,
+  activeStrategyId,
+  switchGuards,
+  busy,
+  onUseStrategy,
+  onClose,
+}: {
+  result: BacktestResult | null
+  activeStrategyId?: string
+  switchGuards: MarketSwitchGuards
+  busy: boolean
+  onUseStrategy: (symbol: string, strategyId: string) => void
+  onClose: () => void
+}) {
+  const dialogRef = useRef<HTMLDialogElement>(null)
+  const [confirmStrategyId, setConfirmStrategyId] = useState<string | null>(null)
+
+  useEffect(() => {
+    const dialog = dialogRef.current
+    if (!dialog) return
+    if (result) {
+      setConfirmStrategyId(null)
+      if (!dialog.open) dialog.showModal()
+    } else if (dialog.open) {
+      dialog.close()
+    }
+  }, [result])
+
+  if (!result) return null
+  const strategies = result.strategies ? Object.values(result.strategies) : []
+  const recommendedId = result.recommendedStrategyId ?? null
+  const selectedId = result.selectedFromOlderId ?? null
+  const confirmTarget = confirmStrategyId && result.strategies ? result.strategies[confirmStrategyId] : null
+  const switchDisabledReason = !switchGuards.connected
+    ? 'Connect MT5 first'
+    : !switchGuards.isDemo
+      ? 'Demo account only'
+      : switchGuards.botRunning
+        ? 'Stop the bot first'
+        : switchGuards.botOpenPositions > 0
+          ? 'Close open position first'
+          : busy
+            ? 'Switching…'
+            : null
+
+  return <dialog
+    ref={dialogRef}
+    aria-labelledby="bt-compare-title"
+    onCancel={(event) => { event.preventDefault(); onClose() }}
+    className="w-[min(96vw,960px)] rounded-2xl border border-line bg-panel p-0 text-ink backdrop:bg-black/70"
+  >
+    <div className="max-h-[88vh] overflow-y-auto p-4 sm:p-6">
+      <div className="flex flex-wrap items-start justify-between gap-3 border-b border-line pb-3">
+        <div>
+          <h2 id="bt-compare-title" className="font-display text-xl font-bold">Backtest comparison · {result.symbol}</h2>
+          <p className="mt-1 text-xs text-muted">
+            Chosen strictly from the older 70% segment, then verified on the newest 30%. Equity: {result.equity.toFixed(2)}.
+          </p>
+        </div>
+        <button type="button" className={btn} onClick={onClose}>Close</button>
+      </div>
+
+      {recommendedId ? (
+        <div role="status" className="mt-4 rounded-xl border border-mint/30 bg-[#1a2d29] px-4 py-3 text-sm text-mint">
+          <strong className="font-bold">Recommended:</strong> {result.strategies?.[recommendedId]?.strategyName ?? recommendedId} passed both the older 70% selection and newest 30% check.
+        </div>
+      ) : (
+        <div role="status" className="mt-4 rounded-xl border border-amber/30 bg-[#32281f] px-4 py-3 text-sm text-amber">
+          <strong className="font-bold">No recommended strategy. Do not run the bot on this market.</strong>
+          {result.reasons.length > 0 && <ul className="mt-1.5 list-disc space-y-0.5 pl-4 text-xs">
+            {result.reasons.map((r) => <li key={r}>{r}</li>)}
+          </ul>}
+        </div>
+      )}
+
+      {confirmTarget && <div role="alert" className="mt-4 rounded-xl border border-violet/40 bg-[#241d34] p-4">
+        <p className="text-sm font-semibold text-ink">
+          Switch active strategy to {confirmTarget.strategyName ?? confirmTarget.strategyId} on {result.symbol}?
+        </p>
+        <p className="mt-1 text-xs text-muted">
+          The bot will stay stopped after switching.
+          {!confirmTarget.passed && ' This strategy did not pass backtesting, so the bridge will block starting the bot on it.'}
+        </p>
+        <div className="mt-3 flex flex-wrap gap-2">
+          <button
+            type="button"
+            disabled={busy}
+            className="min-h-10 rounded-lg bg-[#bc9aff] px-4 text-xs font-bold text-[#201137] hover:bg-[#ceb5ff] disabled:opacity-50"
+            onClick={() => { onUseStrategy(result.symbol, confirmTarget.strategyId ?? ''); setConfirmStrategyId(null) }}
+          >{busy ? 'Applying…' : 'Confirm strategy'}</button>
+          <button type="button" className={btn} onClick={() => setConfirmStrategyId(null)}>Cancel</button>
+        </div>
+      </div>}
+
+      <div className="mt-4 space-y-3">
+        {strategies.map((s) => {
+          const sid = s.strategyId ?? ''
+          const isRecommended = sid === recommendedId
+          const isOlderChoice = sid === selectedId
+          const isCurrent = sid === activeStrategyId
+          const badge = backtestBadge(s)
+          return <div key={sid} className={`rounded-xl border p-3.5 ${isRecommended ? 'border-mint/40 bg-[#182623]' : 'border-line bg-canvas'}`}>
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="font-display text-sm font-bold text-ink">{s.strategyName ?? sid}</h3>
+                {badge && <span className={`rounded border px-1.5 py-0.5 text-[10px] font-bold ${badge.cls}`}>{badge.label}</span>}
+                {isRecommended && <span className="rounded border border-mint/40 bg-[#1f3b34] px-1.5 py-0.5 text-[10px] font-bold text-mint">Recommended</span>}
+                {isOlderChoice && !isRecommended && <span className="rounded border border-amber/30 bg-[#32281f] px-1.5 py-0.5 text-[10px] font-bold text-amber">Best on older 70%</span>}
+              </div>
+              <div className="flex flex-col items-end gap-1">
+                {isCurrent ? (
+                  <span className="rounded-md border border-violet/40 bg-[#29213d] px-2.5 py-1 text-xs font-semibold text-violet">Active</span>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={Boolean(switchDisabledReason)}
+                    className={btn}
+                    onClick={() => setConfirmStrategyId(sid)}
+                  >Use this strategy</button>
+                )}
+                {!isCurrent && switchDisabledReason && <span className="text-[11px] text-muted">{switchDisabledReason}</span>}
+              </div>
+            </div>
+            {s.reasons.length > 0 && <ul className="mt-2 list-disc space-y-0.5 pl-4 text-xs text-amber">
+              {s.reasons.map((r) => <li key={r}>{r}</li>)}
+            </ul>}
+            {(s.older || s.newer) && <div className="mt-3 grid gap-2.5 lg:grid-cols-2">
+              {s.older && <SegmentCard seg={s.older} />}
+              {s.newer && <SegmentCard seg={s.newer} />}
+            </div>}
+          </div>
+        })}
+      </div>
+    </div>
+  </dialog>
 }

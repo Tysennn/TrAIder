@@ -14,18 +14,36 @@ import {
   type ScopePair,
   type ScopeTimeframe,
   type StatCategory,
+  type TradingStrategyItem,
 } from '@/lib/knowledge'
+import type { BacktestResult } from './mt5'
+
+const STRATEGY_ID_BY_NAME: Record<string, string> = {
+  'trend breakout': 'trend_breakout',
+  'london range breakout': 'london_range_breakout',
+  'range reversion': 'range_reversion',
+  'trend pullback': 'trend_pullback',
+}
 
 const panel = 'min-w-0 rounded-[18px] border border-line bg-panel'
 const field = 'mt-1.5 block min-h-11 w-full rounded-lg border border-line bg-canvas px-3 py-2 text-sm text-ink placeholder:text-muted/60 focus:border-violet'
 const primaryBtn = 'inline-flex min-h-11 items-center justify-center gap-2 rounded-lg bg-workspace-lavender px-4 text-sm font-bold text-workspace-on-lavender hover:bg-workspace-lavender-hover disabled:opacity-60'
 const secondaryBtn = 'inline-flex min-h-10 items-center justify-center gap-1.5 rounded-lg border border-line bg-[#3c3a37] px-3 text-xs font-semibold text-ink hover:border-violet/60 hover:bg-[#494642]'
 
-export default function KnowledgeBase({ selectedPair, availablePairs }: { selectedPair: ScopePair; availablePairs?: readonly string[] }) {
+export default function KnowledgeBase({
+  selectedPair,
+  availablePairs,
+  backtestResults,
+}: {
+  selectedPair: ScopePair
+  availablePairs?: readonly string[]
+  backtestResults?: Record<string, BacktestResult>
+}) {
   const pairOptions = availablePairs && availablePairs.length ? ['ALL', ...availablePairs] : [...scopePairs]
-  const [tab, setTab] = useState<'stats' | 'patterns'>('stats')
+  const [tab, setTab] = useState<'stats' | 'patterns' | 'strategies'>('stats')
   const [stats, setStats] = useState<MarketStatItem[]>([])
   const [patterns, setPatterns] = useState<MarketPatternItem[]>([])
+  const [strategies, setStrategies] = useState<TradingStrategyItem[]>([])
   const [loading, setLoading] = useState(true)
   const [status, setStatus] = useState('')
   const [error, setError] = useState('')
@@ -56,15 +74,18 @@ export default function KnowledgeBase({ selectedPair, availablePairs }: { select
     setLoading(true)
     setError('')
     try {
-      const [statsRes, patRes] = await Promise.all([
+      const [statsRes, patRes, stratRes] = await Promise.all([
         fetch('/api/market-stats', { cache: 'no-store' }),
         fetch('/api/market-patterns', { cache: 'no-store' }),
+        fetch('/api/trading-strategies', { cache: 'no-store' }),
       ])
-      if (!statsRes.ok || !patRes.ok) throw new Error()
+      if (!statsRes.ok || !patRes.ok || !stratRes.ok) throw new Error()
       const statsJson = await statsRes.json() as { stats: MarketStatItem[] }
       const patJson = await patRes.json() as { patterns: MarketPatternItem[] }
+      const stratJson = await stratRes.json() as { strategies: TradingStrategyItem[] }
       setStats(statsJson.stats)
       setPatterns(patJson.patterns)
+      setStrategies(stratJson.strategies)
     } catch {
       setError('Unable to load saved statistics and patterns. Check your database connection.')
     } finally {
@@ -185,7 +206,7 @@ export default function KnowledgeBase({ selectedPair, availablePairs }: { select
 
   return <div className="space-y-4">
     <div className="flex flex-wrap items-center justify-between gap-3">
-      <div className="flex gap-2" role="tablist" aria-label="Knowledge sections">
+      <div className="flex flex-wrap gap-2" role="tablist" aria-label="Knowledge sections">
         <button role="tab" type="button" aria-selected={tab === 'stats'} onClick={() => setTab('stats')}
           className={`min-h-11 rounded-lg border px-4 text-sm font-semibold ${tab === 'stats' ? 'border-[#ceb3ff] bg-[#e4d3ff] text-[#352055]' : 'border-line bg-panel text-ink hover:border-violet/60'}`}>
           Forex Statistics ({stats.length})
@@ -194,6 +215,10 @@ export default function KnowledgeBase({ selectedPair, availablePairs }: { select
           className={`min-h-11 rounded-lg border px-4 text-sm font-semibold ${tab === 'patterns' ? 'border-[#ceb3ff] bg-[#e4d3ff] text-[#352055]' : 'border-line bg-panel text-ink hover:border-violet/60'}`}>
           Market Patterns ({patterns.length})
         </button>
+        <button role="tab" type="button" aria-selected={tab === 'strategies'} onClick={() => setTab('strategies')}
+          className={`min-h-11 rounded-lg border px-4 text-sm font-semibold ${tab === 'strategies' ? 'border-[#ceb3ff] bg-[#e4d3ff] text-[#352055]' : 'border-line bg-panel text-ink hover:border-violet/60'}`}>
+          Strategies ({strategies.length})
+        </button>
       </div>
       <a href="/admin" className={secondaryBtn}>Manage in Payload Admin</a>
     </div>
@@ -201,7 +226,58 @@ export default function KnowledgeBase({ selectedPair, availablePairs }: { select
     {error && <p role="alert" className="rounded-xl border border-rose/40 bg-[#33222d] px-4 py-3 text-sm text-rose">{error}</p>}
     {status && <p role="status" className="rounded-xl border border-mint/40 bg-[#1a2d29] px-4 py-3 text-sm text-mint">{status}</p>}
 
-    {tab === 'stats' ? <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)]">
+    {tab === 'strategies' ? <section className={`${panel} space-y-4 p-5`} aria-label="Trading strategy library">
+      <div>
+        <h2 className="font-display text-xl font-bold">Strategy Library</h2>
+        <p className="mt-1 text-sm text-muted">
+          All four built-in strategies are stored in <span className="font-mono text-ink">TradingStrategies</span> once (no duplicates).
+          Editing text here <strong className="text-ink">never</strong> changes what the MT5 bridge bot executes — rules are fixed inside the bridge.
+        </p>
+      </div>
+      {loading ? <p className="text-sm text-muted">Loading strategies…</p> : !strategies.length ? (
+        <p className="rounded-xl border border-line bg-canvas p-4 text-sm text-muted">No strategies loaded.</p>
+      ) : <div className="grid gap-3 lg:grid-cols-2">
+        {strategies.map((item) => {
+          const sid = STRATEGY_ID_BY_NAME[item.name.trim().toLowerCase()]
+          const marketStatuses = sid && backtestResults
+            ? Object.values(backtestResults).map((root) => {
+                const entry = root.strategies?.[sid] ?? (sid === 'trend_breakout' ? root : undefined)
+                if (!entry) return null
+                const validPass = entry.status === 'PASSED' && entry.passed && !root.expired && !entry.configChanged
+                return {
+                  symbol: root.symbol,
+                  label: validPass ? 'PASSED' : root.expired ? 'EXPIRED' : entry.status === 'NOT_ENOUGH_DATA' ? 'NOT ENOUGH DATA' : 'FAILED',
+                  cls: validPass ? 'border-mint/30 bg-[#1a2d29] text-mint' : entry.status === 'NOT_ENOUGH_DATA' || root.expired ? 'border-amber/30 bg-[#32281f] text-amber' : 'border-rose/30 bg-[#33222d] text-rose',
+                }
+              }).filter((x): x is { symbol: string; label: string; cls: string } => x !== null)
+            : []
+          return <article key={item.id} className="rounded-xl border border-line bg-canvas p-4">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h3 className="font-display text-base font-bold text-ink">{item.name}</h3>
+                <p className="mt-1 flex flex-wrap gap-1.5 text-xs">
+                  <span className="rounded border border-amber/30 bg-[#32281f] px-2 py-0.5 font-semibold text-amber">Unproven until tested</span>
+                  <span className="rounded border border-line bg-panel px-2 py-0.5 font-mono text-muted">{item.timeframe} · {item.direction}</span>
+                </p>
+              </div>
+              <span className={`rounded border px-2 py-0.5 text-xs font-semibold ${item.status === 'Active' ? 'border-mint/30 bg-[#1a2d29] text-mint' : 'border-line text-muted'}`}>{item.status}</span>
+            </div>
+            <p className="mt-3 text-sm leading-relaxed text-ink/90"><strong className="font-semibold text-ink">Rules:</strong> {item.rules}</p>
+            {item.riskRules && <p className="mt-2 text-xs leading-relaxed text-muted"><strong className="font-semibold text-ink">Risk rules:</strong> {item.riskRules}</p>}
+            <div className="mt-3 border-t border-line/60 pt-2.5">
+              <p className="text-[11px] font-semibold uppercase tracking-wide text-muted">Latest test status per market</p>
+              {marketStatuses.length === 0 ? (
+                <p className="mt-1 text-xs text-muted">Not tested yet. Run a backtest on the Markets page.</p>
+              ) : <div className="mt-1.5 flex flex-wrap gap-1.5">
+                {marketStatuses.map((ms) => (
+                  <span key={ms.symbol} className={`rounded border px-2 py-0.5 font-mono text-[11px] font-semibold ${ms.cls}`}>{ms.symbol}: {ms.label}</span>
+                ))}
+              </div>}
+            </div>
+          </article>
+        })}
+      </div>}
+    </section> : tab === 'stats' ? <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)]">
       <form onSubmit={submitStat} className={`${panel} space-y-3 p-5`}>
         <div>
           <h2 className="font-display text-xl font-bold">Add Forex Statistic</h2>
