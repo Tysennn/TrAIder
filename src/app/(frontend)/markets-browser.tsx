@@ -1,21 +1,47 @@
 'use client'
 
 import { useEffect, useRef, useState } from 'react'
-import type { Mt5CatalogItem, Mt5CatalogPage, MyMarket } from './mt5'
+import type { MarketRecommendationItem, Mt5CatalogItem, Mt5CatalogPage, MyMarket } from './mt5'
+import { UseMarketButton, type MarketSwitchGuards, type SwitchMarketRequest } from './use-market'
 
 const card = 'rounded-xl border border-line bg-panel p-4 sm:p-5'
-const btn = 'inline-flex min-h-10 items-center justify-center rounded-lg border border-line bg-[#3c3a37] px-3 text-xs font-semibold text-ink hover:border-violet/60 hover:bg-[#494642] disabled:cursor-not-allowed disabled:opacity-50'
+const btn = 'inline-flex min-h-9 items-center justify-center rounded-lg border border-line bg-[#3c3a37] px-2.5 text-xs font-semibold text-ink hover:border-violet/60 hover:bg-[#494642] disabled:cursor-not-allowed disabled:opacity-50'
+
+function buildWarnings(symbol: string, rec?: MarketRecommendationItem, open?: boolean): string[] {
+  const warnings: string[] = []
+  if (rec) {
+    warnings.push(...rec.reasons)
+    if (!rec.backtested) {
+      warnings.push('Not backtested — the bot cannot start on it (manual demo orders remain allowed within limits).')
+    }
+  } else {
+    if (open === false) warnings.push('Market is closed or its quote is stale.')
+    if (symbol !== 'EURUSDm') {
+      warnings.push('Not backtested — the bot cannot start on it (manual demo orders remain allowed within limits).')
+    }
+    warnings.push('Not scanned by Market recommendation yet.')
+  }
+  return warnings
+}
 
 export function MarketSearchBar({
   connected,
   myMarkets,
+  activeBotSymbol,
+  recommendations,
+  switchGuards,
   listMt5Markets,
   onAddMarket,
+  onRequestSwitch,
 }: {
   connected: boolean
   myMarkets: MyMarket[]
+  activeBotSymbol: string | null
+  recommendations?: MarketRecommendationItem[]
+  switchGuards: MarketSwitchGuards
   listMt5Markets: (params: { search?: string; category?: string; page?: number }, signal?: AbortSignal) => Promise<Mt5CatalogPage>
   onAddMarket: (item: Mt5CatalogItem) => void
+  onRequestSwitch: (req: SwitchMarketRequest) => void
 }) {
   const [search, setSearch] = useState('')
   const [open, setOpen] = useState(false)
@@ -26,6 +52,7 @@ export function MarketSearchBar({
   const inputRef = useRef<HTMLInputElement>(null)
 
   const mySet = new Set(myMarkets.map((m) => m.symbol))
+  const recMap = new Map((recommendations ?? []).map((r) => [r.symbol, r]))
   const trimmed = search.trim()
 
   useEffect(() => {
@@ -109,7 +136,7 @@ export function MarketSearchBar({
       id="market-search-results"
       role="region"
       aria-label="Market search results"
-      className="absolute right-0 left-0 z-20 mt-2 max-h-80 overflow-y-auto rounded-xl border border-line bg-panel p-2 shadow-xl"
+      className="absolute right-0 left-0 z-20 mt-2 max-h-96 overflow-y-auto rounded-xl border border-line bg-panel p-2 shadow-xl"
     >
       {loading && <p role="status" className="px-3 py-3 text-sm text-muted">Searching…</p>}
 
@@ -125,7 +152,9 @@ export function MarketSearchBar({
       {!loading && error === 'none' && results.length > 0 && <ul className="divide-y divide-line">
         {results.map((item) => {
           const added = mySet.has(item.symbol)
-          return <li key={item.symbol} className="flex items-center justify-between gap-3 px-2 py-2.5">
+          const rec = recMap.get(item.symbol)
+          const isActive = activeBotSymbol === item.symbol
+          return <li key={item.symbol} className="flex flex-wrap items-start justify-between gap-2 px-2 py-2.5">
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-2">
                 <span className="font-display text-sm font-bold text-ink">{item.symbol}</span>
@@ -135,12 +164,32 @@ export function MarketSearchBar({
               </div>
               <p className="mt-0.5 truncate text-xs text-muted">{item.description}</p>
             </div>
-            <button
-              type="button"
-              className={`${btn} shrink-0`}
-              disabled={added}
-              onClick={() => onAddMarket(item)}
-            >{added ? 'Added' : 'Add'}</button>
+            <div className="flex flex-wrap items-start justify-end gap-2">
+              <button
+                type="button"
+                className={btn}
+                disabled={added}
+                onClick={() => onAddMarket(item)}
+              >{added ? 'Added' : 'Add'}</button>
+              <UseMarketButton
+                symbol={item.symbol}
+                active={isActive}
+                guards={switchGuards}
+                onRequest={() => {
+                  setOpen(false)
+                  onRequestSwitch({
+                    symbol: item.symbol,
+                    description: item.description,
+                    category: item.category,
+                    fromSearch: !added,
+                    backtested: rec?.backtested ?? item.symbol === 'EURUSDm',
+                    open: item.open,
+                    recommended: rec?.qualifies,
+                    warnings: buildWarnings(item.symbol, rec, item.open),
+                  })
+                }}
+              />
+            </div>
           </li>
         })}
       </ul>}
@@ -154,18 +203,25 @@ export function MyMarketsSection({
   activeBotSymbol,
   openPositionSymbols,
   unavailableSymbols,
+  recommendations,
+  switchGuards,
   onRemoveMarket,
   onOpenOnTrade,
+  onRequestSwitch,
 }: {
   myMarkets: MyMarket[]
   selectedSymbol: string
   activeBotSymbol: string | null
   openPositionSymbols: ReadonlySet<string>
   unavailableSymbols: ReadonlySet<string>
+  recommendations?: MarketRecommendationItem[]
+  switchGuards: MarketSwitchGuards
   onRemoveMarket: (symbol: string) => string | null
   onOpenOnTrade: (symbol: string) => void
+  onRequestSwitch: (req: SwitchMarketRequest) => void
 }) {
   const [removeNotice, setRemoveNotice] = useState('')
+  const recMap = new Map((recommendations ?? []).map((r) => [r.symbol, r]))
 
   function handleRemove(symbol: string) {
     const reason = onRemoveMarket(symbol)
@@ -186,56 +242,47 @@ export function MyMarketsSection({
         const isBotMarket = activeBotSymbol === item.symbol
         const hasOpenPos = openPositionSymbols.has(item.symbol)
         const isSelected = selectedSymbol === item.symbol
-        return <div key={item.symbol} className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2.5 ${isSelected ? 'border-violet/60 bg-[#241d34]' : 'border-line bg-canvas'}`}>
-          <button type="button" onClick={() => onOpenOnTrade(item.symbol)} className="min-w-0 flex-1 text-left">
-            <span className="flex flex-wrap items-center gap-1.5 font-display text-sm font-bold text-ink">
-              {item.symbol}
-              {isUnavailable && <span className="rounded bg-[#33222d] px-1.5 py-0.5 text-[10px] font-bold text-rose">Unavailable</span>}
-              {isBotMarket && <span className="rounded bg-[#29213d] px-1.5 py-0.5 text-[10px] font-bold text-violet">BOT</span>}
-              {hasOpenPos && <span className="rounded bg-[#32281f] px-1.5 py-0.5 text-[10px] font-bold text-amber">OPEN</span>}
-            </span>
-            <span className="mt-0.5 block truncate text-xs text-muted">{item.description || item.category || 'MT5 symbol'}</span>
-          </button>
-          <button type="button" className={btn} onClick={() => handleRemove(item.symbol)} aria-label={`Remove ${item.symbol}`}>Remove</button>
+        const rec = recMap.get(item.symbol)
+        return <div key={item.symbol} className={`flex flex-col gap-2.5 rounded-lg border px-3 py-2.5 ${isSelected ? 'border-violet/60 bg-[#241d34]' : 'border-line bg-canvas'}`}>
+          <div className="flex items-start justify-between gap-2">
+            <button type="button" onClick={() => onOpenOnTrade(item.symbol)} className="min-w-0 flex-1 text-left">
+              <span className="flex flex-wrap items-center gap-1.5 font-display text-sm font-bold text-ink">
+                {item.symbol}
+                {isUnavailable && <span className="rounded bg-[#33222d] px-1.5 py-0.5 text-[10px] font-bold text-rose">Unavailable</span>}
+                {isBotMarket && <span className="rounded bg-[#29213d] px-1.5 py-0.5 text-[10px] font-bold text-violet">BOT</span>}
+                {hasOpenPos && <span className="rounded bg-[#32281f] px-1.5 py-0.5 text-[10px] font-bold text-amber">OPEN</span>}
+              </span>
+              <span className="mt-0.5 block truncate text-xs text-muted">{item.description || item.category || 'MT5 symbol'}</span>
+            </button>
+            <button
+              type="button"
+              className={btn}
+              onClick={(event) => {
+                event.stopPropagation()
+                handleRemove(item.symbol)
+              }}
+              aria-label={`Remove ${item.symbol}`}
+            >Remove</button>
+          </div>
+          <div className="flex items-center justify-end border-t border-line/60 pt-2">
+            <UseMarketButton
+              symbol={item.symbol}
+              active={isBotMarket}
+              guards={switchGuards}
+              unavailable={isUnavailable}
+              onRequest={() => onRequestSwitch({
+                symbol: item.symbol,
+                description: item.description,
+                category: item.category,
+                backtested: rec?.backtested ?? item.symbol === 'EURUSDm',
+                open: rec?.open,
+                recommended: rec?.qualifies,
+                warnings: buildWarnings(item.symbol, rec, rec?.open),
+              })}
+            />
+          </div>
         </div>
       })}
     </div>
   </section>
-}
-
-export default function MarketsBrowser({
-  connected,
-  myMarkets,
-  selectedSymbol,
-  activeBotSymbol,
-  openPositionSymbols,
-  unavailableSymbols,
-  listMt5Markets,
-  onAddMarket,
-  onRemoveMarket,
-  onOpenOnTrade,
-}: {
-  connected: boolean
-  myMarkets: MyMarket[]
-  selectedSymbol: string
-  activeBotSymbol: string | null
-  openPositionSymbols: ReadonlySet<string>
-  unavailableSymbols: ReadonlySet<string>
-  listMt5Markets: (params: { search?: string; category?: string; page?: number }, signal?: AbortSignal) => Promise<Mt5CatalogPage>
-  onAddMarket: (item: Mt5CatalogItem) => void
-  onRemoveMarket: (symbol: string) => string | null
-  onOpenOnTrade: (symbol: string) => void
-}) {
-  return <div className="grid gap-4">
-    <MarketSearchBar connected={connected} myMarkets={myMarkets} listMt5Markets={listMt5Markets} onAddMarket={onAddMarket}/>
-    <MyMarketsSection
-      myMarkets={myMarkets}
-      selectedSymbol={selectedSymbol}
-      activeBotSymbol={activeBotSymbol}
-      openPositionSymbols={openPositionSymbols}
-      unavailableSymbols={unavailableSymbols}
-      onRemoveMarket={onRemoveMarket}
-      onOpenOnTrade={onOpenOnTrade}
-    />
-  </div>
 }

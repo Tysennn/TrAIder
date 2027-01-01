@@ -5,6 +5,7 @@ import { signOut } from './auth-actions'
 import DemoTradingDesk, { MarketRecommendationPanel, Mt5DealsSection, useDemoDeskData } from './demo-trading-desk'
 import KnowledgeBase from './knowledge-base'
 import { MarketSearchBar, MyMarketsSection } from './markets-browser'
+import { MarketSwitchConfirmDialog, type MarketSwitchGuards, type SwitchMarketRequest } from './use-market'
 import StrategyChat from './strategy-chat'
 import { useWorkspaceTheme, type Theme } from './workspace-theme'
 import { Mt5Setup, useMt5Connection, useMt5Overview, type Mt5CatalogItem, type Mt5Market, type Mt5Performance, type MyMarket } from './mt5'
@@ -461,6 +462,51 @@ export default function HomePage({ displayName }: { displayName?: string }) {
   const openPositionSymbols = new Set((desk.state?.positions ?? []).map((p) => p.symbol))
   const unavailableSymbols = new Set(desk.recs?.skippedUnoffered ?? [])
   const activeBotSymbol = desk.state?.symbol ?? null
+  const [switchRequest, setSwitchRequest] = useState<SwitchMarketRequest | null>(null)
+  const [switchBusy, setSwitchBusy] = useState(false)
+  const [switchNotice, setSwitchNotice] = useState('')
+  const switchGuards: MarketSwitchGuards = {
+    connected,
+    isDemo: (desk.state?.mode ?? account?.mode) === 'demo',
+    botRunning: Boolean(connected && desk.state?.bot.running),
+    botOpenPositions: desk.state?.botOpenPositions ?? 0,
+    busy: switchBusy,
+  }
+
+  async function confirmSwitchMarket() {
+    if (!switchRequest) return
+    const req = switchRequest
+    setSwitchBusy(true)
+    try {
+      const res = await mt5.setDemoSymbol(req.symbol)
+      if (res.status === 'ok') {
+        if (req.fromSearch) {
+          addMarket({
+            symbol: req.symbol,
+            description: req.description ?? req.symbol,
+            category: req.category ?? 'Other',
+            tradeAllowed: true,
+            open: req.open ?? true,
+          })
+        }
+        setPair(req.symbol)
+        setSwitchNotice(res.message || `Switched active market to ${req.symbol}. Bot stays stopped.`)
+        setSwitchRequest(null)
+        await Promise.all([
+          desk.refresh(AbortSignal.timeout(10000)),
+          desk.refreshRecs(AbortSignal.timeout(15000)),
+        ])
+      } else {
+        setSwitchNotice(res.message || `Unable to switch market (${res.status}).`)
+        setSwitchRequest(null)
+      }
+    } catch (error) {
+      setSwitchNotice(error instanceof Error ? error.message : 'Market switch failed.')
+      setSwitchRequest(null)
+    } finally {
+      setSwitchBusy(false)
+    }
+  }
 
   function addMarket(item: Mt5CatalogItem) {
     setMyMarkets((prev) => {
@@ -619,16 +665,41 @@ export default function HomePage({ displayName }: { displayName?: string }) {
           <Mt5DealsSection connected={connected} account={account} state={desk.state}/>
         </div>}
         {view === 'Markets' && <div className="grid gap-4">
-          <MarketSearchBar connected={connected} myMarkets={myMarkets} listMt5Markets={mt5.listMt5Markets} onAddMarket={addMarket}/>
-          <MarketRecommendationPanel connected={connected} account={account} desk={desk} setDemoSymbol={mt5.setDemoSymbol}/>
+          <MarketSearchBar
+            connected={connected}
+            myMarkets={myMarkets}
+            activeBotSymbol={activeBotSymbol}
+            recommendations={desk.recs?.markets}
+            switchGuards={switchGuards}
+            listMt5Markets={mt5.listMt5Markets}
+            onAddMarket={addMarket}
+            onRequestSwitch={setSwitchRequest}
+          />
+          <MarketRecommendationPanel
+            connected={connected}
+            account={account}
+            desk={desk}
+            switchGuards={switchGuards}
+            switchNotice={switchNotice}
+            onRequestSwitch={setSwitchRequest}
+          />
           <MyMarketsSection
             myMarkets={myMarkets}
             selectedSymbol={pair}
             activeBotSymbol={activeBotSymbol}
             openPositionSymbols={openPositionSymbols}
             unavailableSymbols={unavailableSymbols}
+            recommendations={desk.recs?.markets}
+            switchGuards={switchGuards}
             onRemoveMarket={removeMarket}
             onOpenOnTrade={(sym) => { choosePair(sym); changeView('Trade') }}
+            onRequestSwitch={setSwitchRequest}
+          />
+          <MarketSwitchConfirmDialog
+            request={switchRequest}
+            busy={switchBusy}
+            onConfirm={() => void confirmSwitchMarket()}
+            onCancel={() => setSwitchRequest(null)}
           />
         </div>}
         {view === 'MCP Connector' && <>

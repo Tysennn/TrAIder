@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from 'react'
 import type { DemoActionResult, DemoTradingState, MarketRecommendations, Mt5Money } from './mt5'
+import { UseMarketButton, type MarketSwitchGuards, type SwitchMarketRequest } from './use-market'
 
 type Side = 'Buy' | 'Sell'
 type PendingConfirm =
@@ -130,35 +131,19 @@ export function MarketRecommendationPanel({
   connected,
   account,
   desk,
-  setDemoSymbol,
+  switchGuards,
+  switchNotice,
+  onRequestSwitch,
 }: {
   connected: boolean
   account?: { mode: 'demo' | 'real'; equity?: Mt5Money; balance?: Mt5Money }
   desk: DemoDeskData
-  setDemoSymbol: (symbol: string) => Promise<DemoActionResult>
+  switchGuards: MarketSwitchGuards
+  switchNotice?: string
+  onRequestSwitch: (req: SwitchMarketRequest) => void
 }) {
-  const { state, recs, recsLoading, recsError, refresh, refreshRecs } = desk
-  const [busySwitch, setBusySwitch] = useState(false)
-  const [notice, setNotice] = useState('')
-  const [confirmSwitch, setConfirmSwitch] = useState<{ symbol: string; backtested: boolean } | null>(null)
-  const isDemo = (state?.mode ?? account?.mode) === 'demo'
-  const botRunning = Boolean(connected && state?.bot.running)
-  const botOpenCount = state?.botOpenPositions ?? 0
+  const { state, recs, recsLoading, recsError, refreshRecs } = desk
   const currency = state?.earnings.currency ?? account?.equity?.currency ?? 'USD'
-
-  async function executeSwitchSymbol(symbol: string) {
-    setConfirmSwitch(null)
-    setBusySwitch(true)
-    try {
-      const res = await setDemoSymbol(symbol)
-      setNotice(res.message || (res.status === 'ok' ? `Switched active market to ${symbol}.` : `Unable to switch market (${res.status}).`))
-      await Promise.all([refresh(AbortSignal.timeout(10000)), refreshRecs(AbortSignal.timeout(15000))])
-    } catch (error) {
-      setNotice(error instanceof Error ? error.message : 'Market switch failed.')
-    } finally {
-      setBusySwitch(false)
-    }
-  }
 
   return <section id="market-recommendations" className={`${card} scroll-mt-6`} aria-labelledby="demo-recs-title">
     <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
@@ -172,16 +157,7 @@ export function MarketRecommendationPanel({
       </div>
     </div>
     {recsError && <p role="alert" className="mb-2 rounded-lg border border-amber/30 bg-[#32281f] px-3 py-2 text-xs text-amber">{recsError}</p>}
-    {notice && <p role="status" className="mb-2 rounded-lg border border-line bg-[#241d34] px-3 py-2 text-xs text-ink">{notice}</p>}
-    {confirmSwitch && <div role="alertdialog" aria-label="Confirm market switch" className="mb-3 rounded-lg border border-violet/40 bg-[#241d34] p-3.5">
-      <p className="text-sm font-semibold text-ink">
-        Switch the active market to {confirmSwitch.symbol}?{confirmSwitch.backtested ? ' The bot stays stopped.' : ' This symbol is Not backtested, so the bot cannot start on it (manual demo orders stay allowed within limits).'}
-      </p>
-      <div className="mt-3 flex flex-wrap gap-2">
-        <button type="button" className={control} disabled={busySwitch} onClick={() => void executeSwitchSymbol(confirmSwitch.symbol)}>{busySwitch ? 'Switching…' : `Use ${confirmSwitch.symbol}`}</button>
-        <button type="button" className={control} disabled={busySwitch} onClick={() => setConfirmSwitch(null)}>Cancel</button>
-      </div>
-    </div>}
+    {switchNotice && <p role="status" className="mb-2 rounded-lg border border-line bg-[#241d34] px-3 py-2 text-xs text-ink">{switchNotice}</p>}
     <div className="overflow-x-auto focus-visible:outline-2 focus-visible:outline-violet" tabIndex={0} role="region" aria-label="Market recommendation table">
       <table className="w-full min-w-[44rem] text-left text-sm tabular-nums">
         <thead className="border-b border-line text-muted">
@@ -190,7 +166,10 @@ export function MarketRecommendationPanel({
         <tbody>
           {(!connected || !recs?.markets.length) && <tr><td colSpan={6} className="py-3 text-muted">{connected ? (recsLoading ? 'Scanning offered MT5 markets…' : 'No supported markets found from broker.') : 'Connect MT5 to scan markets.'}</td></tr>}
           {connected && recs?.markets.map((m) => {
-            const canSwitch = isDemo && !botRunning && botOpenCount === 0 && !m.active && !busySwitch
+            const warnings = [
+              ...m.reasons,
+              ...(!m.backtested ? ['Not backtested — the bot cannot start on it (manual demo orders remain allowed within limits).'] : []),
+            ]
             return <tr key={m.symbol} className="border-b border-line last:border-0">
               <td className="py-2 pr-3 font-semibold whitespace-nowrap">
                 {m.symbol}
@@ -206,9 +185,18 @@ export function MarketRecommendationPanel({
               <td className={`py-2 pr-3 font-mono text-xs ${m.withinRisk ? 'text-ink' : 'text-rose'}`}>{m.minLotRisk !== null ? `${m.minLotRisk.toFixed(2)} / ${m.maxRisk.toFixed(2)} ${currency}` : '—'}</td>
               <td className={`py-2 pr-3 text-xs ${m.newsAllowed ? 'text-mint' : 'text-amber'}`}>{m.newsAllowed ? 'Clear' : 'Blocked'}</td>
               <td className="py-2 text-right whitespace-nowrap">
-                {m.active
-                  ? <span className="text-xs text-muted">In use</span>
-                  : <button type="button" className={`${control} min-h-9 px-2.5 text-xs`} disabled={!canSwitch} title={botRunning ? 'Stop the bot before switching' : botOpenCount > 0 ? 'Close open bot position before switching' : undefined} onClick={() => setConfirmSwitch({ symbol: m.symbol, backtested: m.backtested })}>Use this market</button>}
+                <UseMarketButton
+                  symbol={m.symbol}
+                  active={m.active}
+                  guards={switchGuards}
+                  onRequest={() => onRequestSwitch({
+                    symbol: m.symbol,
+                    backtested: m.backtested,
+                    open: m.open,
+                    recommended: m.qualifies,
+                    warnings,
+                  })}
+                />
               </td>
             </tr>
           })}
