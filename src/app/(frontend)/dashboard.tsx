@@ -6,7 +6,7 @@ import DemoTradingDesk from './demo-trading-desk'
 import KnowledgeBase from './knowledge-base'
 import StrategyChat from './strategy-chat'
 import { useWorkspaceTheme, type Theme } from './workspace-theme'
-import { Mt5ConnectedCard, Mt5Setup, useMt5Connection, useMt5Overview, type Mt5Market, type Mt5Performance } from './mt5'
+import { Mt5Setup, useMt5Connection, useMt5Overview, type Mt5Market, type Mt5Performance } from './mt5'
 import { actions, demoSignals, isDecision, isPair, markets, pairs, periods, type Decision, type Pair, type Period, type Signal } from '@/lib/forex'
 
 const paths = {
@@ -273,9 +273,11 @@ function DecisionSource({ source, onChange, className = '' }: { source: Source; 
   </select>
 }
 
-function ProfileMenu({ displayName, account, theme, setTheme, source, onSourceChange }: {
+function ProfileMenu({ displayName, account, connected, openSetup, theme, setTheme, source, onSourceChange }: {
   displayName?: string
   account: ReturnType<typeof useMt5Connection>['connection']['account']
+  connected: boolean
+  openSetup: () => void
   theme: Theme
   setTheme: (theme: Theme) => void
   source: Source
@@ -326,11 +328,21 @@ function ProfileMenu({ displayName, account, theme, setTheme, source, onSourceCh
         <h2 id="profile-dialog-title" className="font-display text-2xl font-bold tracking-tight">{section}</h2>
         <button type="button" aria-label="Close dialog" onClick={() => dialog.current?.close()} className={`${lightButton} size-11 shrink-0 px-0`}><Icon name="close" size={19}/></button>
       </div>
-      {section === 'Account Details' && <dl className="divide-y divide-(--workspace-line) text-sm">
-        {[['Profile', profileName], ['Broker', account?.company ?? 'Not connected'], ['Trading platform', 'MetaTrader 5'],
-          ...(account ? [['MT5 server', account.server], ['MT5 account', `Ending in ${account.loginTail}`]] : [])].map(([label, value]) =>
-          <div key={label} className="grid grid-cols-[minmax(0,2fr)_minmax(0,3fr)] gap-3 py-3"><dt className="text-(--workspace-muted)">{label}</dt><dd className="text-right font-semibold wrap-anywhere">{value}</dd></div>)}
-      </dl>}
+      {section === 'Account Details' && <div className="space-y-4 text-sm">
+        {connected && account && <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-(--workspace-line) px-3 py-2.5">
+          <p className={`flex items-center gap-2 font-semibold ${theme === 'dark' ? 'text-mint' : 'text-[#146c53]'}`}><span className={`size-2 shrink-0 rounded-full ${theme === 'dark' ? 'bg-mint' : 'bg-[#198765]'}`} aria-hidden="true"/> MCP connected · MetaTrader 5</p>
+          <span className={`rounded-md border px-2 py-0.5 text-xs font-bold ${account.mode === 'real'
+            ? (theme === 'dark' ? 'border-amber/30 bg-[#33291e] text-amber' : 'border-[#d6a45b] bg-[#fff4e3] text-[#855100]')
+            : (theme === 'dark' ? 'border-mint/25 bg-[#1a2d29] text-mint' : 'border-[#7ec5ad] bg-[#e6f6f0] text-[#146c53]')}`}>{account.mode === 'real' ? 'REAL ACCOUNT' : 'DEMO ACCOUNT'}</span>
+        </div>}
+        <dl className="divide-y divide-(--workspace-line) text-sm">
+          {[['Profile', profileName], ['Broker', connected && account ? account.company : 'No broker connected'], ['Trading platform', 'MetaTrader 5'],
+            ...(connected && account ? [['MT5 server', account.server], ['MT5 account', `Ending in ${account.loginTail}`]] : [])].map(([label, value]) =>
+            <div key={label} className="grid grid-cols-[minmax(0,2fr)_minmax(0,3fr)] gap-3 py-3"><dt className="text-(--workspace-muted)">{label}</dt><dd className="text-right font-semibold wrap-anywhere">{value}</dd></div>)}
+        </dl>
+        {connected && account && <p className="text-sm leading-relaxed text-(--workspace-muted)">{account.mode === 'demo' ? 'Real accounts are blocked from order execution. Demo orders require --allow-demo-trading on the bridge.' : 'Real account connected: order execution is permanently disabled.'}</p>}
+        <button type="button" className={`${lightButton} w-full`} onClick={() => { dialog.current?.close(); openSetup() }}>Manage connection</button>
+      </div>}
       {section === 'AI Models' && <p className="text-sm leading-relaxed text-(--workspace-muted)">No AI model is configured in this workspace. The Decision Log shows simulated decisions or signals from the shared feed.</p>}
       {section === 'Theme' && <fieldset className="space-y-2">
         <legend className="mb-3 text-sm text-(--workspace-muted)">Choose a theme for this session.</legend>
@@ -430,13 +442,25 @@ export default function HomePage({ displayName }: { displayName?: string }) {
           <span className="grid size-12 shrink-0 place-items-center rounded-xl border-2 border-current bg-(--workspace-surface)"><Icon name="logo" size={25}/></span>
           <div><p className="font-display text-3xl leading-none font-bold tracking-tight">TrAIder<span className="text-workspace-violet">.</span></p><p className="mt-1 text-sm font-medium text-(--workspace-muted)">Forex workspace</p></div>
         </div>
-        <div className="ml-auto flex max-w-full items-center gap-3">
-          <div className="min-w-0 max-w-60 text-right text-sm leading-5 wrap-anywhere">
-            <p className="font-bold">{displayName || 'Trading account'}</p>
-            <p className="text-(--workspace-muted)">{account?.company ?? 'No broker connected'}</p>
-            <p className="text-(--workspace-muted)">MetaTrader 5</p>
+        <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-3 sm:flex-nowrap">
+          <div className="min-w-0 max-w-full text-right text-sm leading-5 wrap-break-word sm:max-w-sm">
+            {displayName && <p className="font-bold">{displayName}</p>}
+            {connected && account ? <>
+              <div className="flex flex-wrap items-center justify-end gap-x-2 gap-y-1">
+                <p className={`inline-flex items-center gap-1.5 text-xs font-semibold ${theme === 'dark' ? 'text-mint' : 'text-[#146c53]'}`}><span className={`size-2 shrink-0 rounded-full ${theme === 'dark' ? 'bg-mint' : 'bg-[#198765]'}`} aria-hidden="true"/> MCP connected · MetaTrader 5</p>
+                <span className={`rounded-md border px-2 py-0.5 text-[11px] font-bold leading-tight ${account.mode === 'real'
+                  ? (theme === 'dark' ? 'border-amber/30 bg-[#33291e] text-amber' : 'border-[#d6a45b] bg-[#fff4e3] text-[#855100]')
+                  : (theme === 'dark' ? 'border-mint/25 bg-[#1a2d29] text-mint' : 'border-[#7ec5ad] bg-[#e6f6f0] text-[#146c53]')}`}>{account.mode === 'real' ? 'REAL ACCOUNT' : 'DEMO ACCOUNT'}</span>
+              </div>
+              <p className="font-semibold">{account.company}</p>
+              <p className="text-xs text-(--workspace-muted)">{account.server} · Account ending in {account.loginTail}</p>
+            </> : <>
+              {!displayName && <p className="font-bold">Trading account</p>}
+              <p className="text-(--workspace-muted)">No broker connected</p>
+              <p className="text-(--workspace-muted)">MetaTrader 5</p>
+            </>}
           </div>
-          <ProfileMenu displayName={displayName} account={account} theme={theme} setTheme={setTheme} source={source} onSourceChange={chooseSource}/>
+          <ProfileMenu displayName={displayName} account={account} connected={connected} openSetup={() => changeView('MCP Connector')} theme={theme} setTheme={setTheme} source={source} onSourceChange={chooseSource}/>
         </div>
       </header>
       <div className="grid min-w-0 gap-5 lg:grid-cols-[145px_minmax(0,1fr)] lg:gap-5">
@@ -475,7 +499,6 @@ export default function HomePage({ displayName }: { displayName?: string }) {
               <CurrentDecision signal={rows[0]} source={source} openLog={linkToLog} error={loading ? 'Checking shared decisions…' : error} connected={connected}/>
             </div>
           </div>
-          {account && <Mt5ConnectedCard account={account} openSetup={() => changeView('MCP Connector')}/>}
           {connected && <PerformanceCards data={performance} message={mt5Message}/>}
         </div>}
         {view === 'Knowledge Base' && <KnowledgeBase selectedPair={pair}/>}
