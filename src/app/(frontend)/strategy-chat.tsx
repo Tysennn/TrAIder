@@ -32,7 +32,8 @@ const starterPrompts = [
   'Make a sell breakout rule for USD/JPY with strict stop-loss invalidation',
 ]
 
-export default function StrategyChat({ selectedPair, selectedPeriod }: { selectedPair: ScopePair; selectedPeriod: ScopeTimeframe }) {
+export default function StrategyChat({ selectedPair, selectedPeriod, availablePairs }: { selectedPair: ScopePair; selectedPeriod: ScopeTimeframe; availablePairs?: readonly string[] }) {
+  const pairOptions = availablePairs && availablePairs.length ? ['ALL', ...availablePairs] : [...scopePairs]
   const [messages, setMessages] = useState<ChatEntry[]>([
     {
       id: 'welcome',
@@ -209,7 +210,7 @@ export default function StrategyChat({ selectedPair, selectedPeriod }: { selecte
             <div className="grid grid-cols-3 gap-2">
               <label className="block text-xs text-muted">Pair
                 <select value={pendingDraft.pair} onChange={(e) => setPendingDraft({ ...pendingDraft, pair: e.target.value as ScopePair })} className={field}>
-                  {scopePairs.map((item) => <option key={item} value={item}>{item}</option>)}
+                  {pairOptions.map((item) => <option key={item} value={item}>{item}</option>)}
                 </select>
               </label>
               <label className="block text-xs text-muted">TF

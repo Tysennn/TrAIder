@@ -4,10 +4,49 @@ import { useEffect, useRef, useState } from 'react'
 import { signOut } from './auth-actions'
 import DemoTradingDesk, { MarketRecommendationPanel, Mt5DealsSection, useDemoDeskData } from './demo-trading-desk'
 import KnowledgeBase from './knowledge-base'
+import MarketsBrowser from './markets-browser'
 import StrategyChat from './strategy-chat'
 import { useWorkspaceTheme, type Theme } from './workspace-theme'
-import { Mt5Setup, useMt5Connection, useMt5Overview, type Mt5Market, type Mt5Performance } from './mt5'
+import { Mt5Setup, useMt5Connection, useMt5Overview, type Mt5CatalogItem, type Mt5Market, type Mt5Performance, type MyMarket } from './mt5'
 import { actions, demoSignals, isDecision, isPair, markets, pairs, periods, type Decision, type Pair, type Period, type Signal } from '@/lib/forex'
+import type { ScopePair } from '@/lib/knowledge'
+
+const DEFAULT_SEED_SYMBOLS = ['EURUSDm', 'GBPUSDm', 'USDJPYm', 'AUDUSDm'] as const
+const DEFAULT_FALLBACK_MARKETS: MyMarket[] = pairs.map((p) => ({ symbol: p, description: p }))
+
+function myMarketsStorageKey(account: { server: string; loginTail: string; mode: string }): string {
+  return `traider.myMarkets.${account.server.toLowerCase()}.${account.loginTail}.${account.mode}`
+}
+
+function readMyMarkets(key: string): MyMarket[] | null {
+  try {
+    const raw = window.localStorage.getItem(key)
+    if (!raw) return null
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return null
+    const items = parsed.filter((item): item is MyMarket => Boolean(item && typeof item === 'object' && typeof (item as MyMarket).symbol === 'string' && (item as MyMarket).symbol.trim().length > 0))
+    return items.length ? items.map((m) => ({ symbol: m.symbol.trim(), ...(typeof m.description === 'string' ? { description: m.description } : {}), ...(typeof m.category === 'string' ? { category: m.category } : {}) })) : null
+  } catch {
+    return null
+  }
+}
+
+function writeMyMarkets(key: string, items: MyMarket[]) {
+  try {
+    window.localStorage.setItem(key, JSON.stringify(items))
+  } catch {
+    // Keep working in memory if storage is unavailable.
+  }
+}
+
+function toDemoPair(symbol: string): Pair | null {
+  if (isPair(symbol)) return symbol
+  const upper = symbol.toUpperCase()
+  for (const p of pairs) {
+    if (upper.startsWith(p.replace('/', ''))) return p
+  }
+  return null
+}
 
 const paths = {
   logo: <><path d="M3 17l5-6 4 3 7-9"/><path d="M14 5h5v5M3 21h18"/></>,
@@ -363,20 +402,85 @@ function ProfileMenu({ displayName, account, connected, openSetup, theme, setThe
 export default function HomePage({ displayName }: { displayName?: string }) {
   const [selectedView, setView] = useState<View>('Trade')
   const [theme, setTheme] = useWorkspaceTheme()
-  const [pair, setPair] = useState<Pair>('EUR/USD')
+  const [pair, setPair] = useState<string>('EUR/USD')
+  const [myMarkets, setMyMarkets] = useState<MyMarket[]>(DEFAULT_FALLBACK_MARKETS)
   const [period, setPeriod] = useState<Period>('1H')
   const [source, setSource] = useState<Source>('demo')
   const [filter, setFilter] = useState<Decision | 'All'>('All')
   const [now, setNow] = useState(0)
-  const [feed, setFeed] = useState<{ pair: Pair; rows: Signal[]; error: string } | null>(null)
+  const [feed, setFeed] = useState<{ pair: string; rows: Signal[]; error: string } | null>(null)
   const main = useRef<HTMLElement>(null)
   const mt5 = useMt5Connection()
   const connected = mt5.connection.state === 'connected'
-  const desk = useDemoDeskData(connected, mt5.readDemoState, mt5.getMarketRecommendations)
+  const account = mt5.connection.account
+  const marketSymbols = myMarkets.map((m) => m.symbol)
+  const desk = useDemoDeskData(connected, mt5.readDemoState, mt5.getMarketRecommendations, connected ? marketSymbols : undefined)
   const view = !connected && selectedView === 'Markets' ? 'Trade' : selectedView
   const overview = useMt5Overview(connected && view === 'Trade', pair, period, mt5.readOverview)
   const mt5Market = overview?.data?.market
   const mt5Message = overview?.error || (overview ? 'This data is not available from MT5 yet.' : 'Reading data from your connected MT5 account…')
+  const storageKey = connected && account ? myMarketsStorageKey(account) : null
+
+  useEffect(() => {
+    if (!connected || !account || !storageKey) {
+      setMyMarkets(DEFAULT_FALLBACK_MARKETS)
+      return
+    }
+    const stored = readMyMarkets(storageKey)
+    if (stored && stored.length > 0) {
+      setMyMarkets(stored)
+      if (!stored.some((m) => m.symbol === pair)) setPair(stored[0].symbol)
+      return
+    }
+    const controller = new AbortController()
+    void (async () => {
+      try {
+        const seeded: MyMarket[] = []
+        for (const sym of DEFAULT_SEED_SYMBOLS) {
+          const res = await mt5.listMt5Markets({ search: sym, category: 'All', page: 1 }, controller.signal)
+          const exact = res.markets.find((item) => item.symbol === sym)
+          if (exact) seeded.push({ symbol: exact.symbol, description: exact.description, category: exact.category })
+        }
+        if (controller.signal.aborted) return
+        const next = seeded.length > 0 ? seeded : DEFAULT_SEED_SYMBOLS.map((sym) => ({ symbol: sym }))
+        setMyMarkets(next)
+        writeMyMarkets(storageKey, next)
+        setPair(next[0].symbol)
+      } catch {
+        if (!controller.signal.aborted) {
+          const fallback = DEFAULT_SEED_SYMBOLS.map((sym) => ({ symbol: sym }))
+          setMyMarkets(fallback)
+          setPair(fallback[0].symbol)
+        }
+      }
+    })()
+    return () => controller.abort()
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [connected, storageKey])
+
+  const openPositionSymbols = new Set((desk.state?.positions ?? []).map((p) => p.symbol))
+  const unavailableSymbols = new Set(desk.recs?.skippedUnoffered ?? [])
+  const activeBotSymbol = desk.state?.symbol ?? null
+
+  function addMarket(item: Mt5CatalogItem) {
+    setMyMarkets((prev) => {
+      if (prev.some((m) => m.symbol === item.symbol)) return prev
+      const next = [...prev, { symbol: item.symbol, description: item.description, category: item.category }]
+      if (storageKey) writeMyMarkets(storageKey, next)
+      return next
+    })
+  }
+
+  function removeMarket(symbol: string): string | null {
+    if (myMarkets.length <= 1) return 'Keep at least one market in My markets.'
+    if (activeBotSymbol && activeBotSymbol === symbol) return `Cannot remove ${symbol}: it is the bot’s active trading market. Switch the bot market first.`
+    if (openPositionSymbols.has(symbol)) return `Cannot remove ${symbol}: there is an open MT5 position on this market.`
+    const next = myMarkets.filter((m) => m.symbol !== symbol)
+    setMyMarkets(next)
+    if (storageKey) writeMyMarkets(storageKey, next)
+    if (pair === symbol && next.length > 0) setPair(next[0].symbol)
+    return null
+  }
 
   useEffect(() => {
     setView((current) => current === (connected ? 'MCP Connector' : 'Markets') ? 'Trade' : current)
@@ -409,10 +513,11 @@ export default function HomePage({ displayName }: { displayName?: string }) {
     return () => { controller.abort(); window.clearInterval(timer) }
   }, [pair, source])
 
-  const choosePair = (value: Pair) => { setPair(value); setFilter('All') }
+  const choosePair = (value: string) => { setPair(value); setFilter('All') }
   const chooseSource = (value: Source) => { if (value !== source) { setFilter('All'); setFeed(null); setSource(value) } }
   const changeView = (value: View) => { setView(value); main.current?.focus({ preventScroll: true }); window.scrollTo(0, 0) }
-  const rows = source === 'demo' ? demoSignals(pair, now) : feed?.pair === pair ? feed.rows : []
+  const demoPair = toDemoPair(pair)
+  const rows = source === 'demo' ? (demoPair ? demoSignals(demoPair, now) : []) : feed?.pair === pair ? feed.rows : []
   const error = source === 'shared' && feed?.pair === pair ? feed.error : ''
   const loading = source === 'shared' && feed?.pair !== pair
   const description: Record<View, string> = {
@@ -431,13 +536,12 @@ export default function HomePage({ displayName }: { displayName?: string }) {
     }, 50)
   }
   const selectMarket = (symbol?: string, unavailable = false) => <label className="relative inline-flex min-w-0 items-center">
-    <select aria-label={unavailable ? 'Market (MCP Connector disconnected)' : 'Select market'} disabled={unavailable} value={unavailable ? '' : pair} className={`${secondary} min-w-24 max-w-full appearance-none pr-8 disabled:cursor-not-allowed disabled:hover:border-line disabled:hover:bg-[#3c3a37]`} onChange={(e) => { if (isPair(e.target.value)) choosePair(e.target.value) }}>
-      {unavailable ? <option value="">{'\u00a0'}</option> : pairs.map((option) => <option key={option} value={option}>{option === pair && symbol ? symbol : option}</option>)}
+    <select aria-label={unavailable ? 'Market (MCP Connector disconnected)' : 'Select market'} disabled={unavailable} value={unavailable ? '' : pair} className={`${secondary} min-w-24 max-w-full appearance-none pr-8 disabled:cursor-not-allowed disabled:hover:border-line disabled:hover:bg-[#3c3a37]`} onChange={(e) => { if (e.target.value) choosePair(e.target.value) }}>
+      {unavailable ? <option value="">{'\u00a0'}</option> : myMarkets.map((option) => <option key={option.symbol} value={option.symbol}>{option.symbol === pair && symbol ? symbol : option.symbol}</option>)}
     </select>
     <span className="pointer-events-none absolute right-2.5 text-ink"><Icon name="chevron" size={14}/></span>
   </label>
   const performance = overview?.data?.performance
-  const account = mt5.connection.account
   const equity = account?.equity
   const formatMoney = (value: number, currency: string, digits: number) =>
     `${new Intl.NumberFormat(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits }).format(value)} ${currency}`
@@ -508,15 +612,26 @@ export default function HomePage({ displayName }: { displayName?: string }) {
           </div>
           {connected && <PerformanceCards data={performance} message={mt5Message}/>}
         </div>}
-        {view === 'Knowledge Base' && <KnowledgeBase selectedPair={pair}/>}
-        {view === 'Strategy Chat' && <StrategyChat selectedPair={pair} selectedPeriod={period}/>}
+        {view === 'Knowledge Base' && <KnowledgeBase selectedPair={(demoPair ?? 'EUR/USD') as ScopePair} availablePairs={marketSymbols}/>}
+        {view === 'Strategy Chat' && <StrategyChat selectedPair={(demoPair ?? 'EUR/USD') as ScopePair} selectedPeriod={period} availablePairs={marketSymbols}/>}
         {view === 'Decision Log' && <div className="grid gap-4">
           <DecisionLog rows={rows} filter={filter} setFilter={setFilter} full onExpand={linkToLog} loading={loading} error={error} now={now}/>
           <Mt5DealsSection connected={connected} account={account} state={desk.state}/>
         </div>}
         {view === 'Markets' && <div className="grid gap-4">
           <MarketRecommendationPanel connected={connected} account={account} desk={desk} setDemoSymbol={mt5.setDemoSymbol}/>
-          <section className="grid gap-3 sm:grid-cols-2" aria-label="Available forex markets">{pairs.map((item) => <button key={item} aria-pressed={pair === item} onClick={() => { choosePair(item); changeView('Trade') }} className={`${panel} flex min-h-24 items-center justify-between gap-2 p-4 text-left hover:border-violet/70 ${pair === item ? 'border-violet/50' : ''}`}><span className="flex min-w-0 items-center gap-2.5"><PairFlags pair={item}/><span><span className="block font-display text-lg font-bold">{item}</span><span className="block text-sm text-muted">{markets[item].name}</span></span></span><span className="text-violet">{pair === item ? 'Selected' : <Icon name="arrow" size={16}/>}</span></button>)}</section>
+          <MarketsBrowser
+            connected={connected}
+            myMarkets={myMarkets}
+            selectedSymbol={pair}
+            activeBotSymbol={activeBotSymbol}
+            openPositionSymbols={openPositionSymbols}
+            unavailableSymbols={unavailableSymbols}
+            listMt5Markets={mt5.listMt5Markets}
+            onAddMarket={addMarket}
+            onRemoveMarket={removeMarket}
+            onOpenOnTrade={(sym) => { choosePair(sym); changeView('Trade') }}
+          />
         </div>}
         {view === 'MCP Connector' && <>
           <Mt5Setup {...mt5}/>

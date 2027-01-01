@@ -1263,5 +1263,156 @@ class MarketRecommendationTests(unittest.TestCase):
         self.assertFalse(st["backtested"])
 
 
+class FakeCatalogMt5(FakeMt5):
+    def __init__(self, symbols, ticks, *, now, trade_mode=0, equity=10000.0):
+        super().__init__(trade_mode=trade_mode, equity=equity, balance=equity)
+        self._symbols = symbols
+        self._by_name = {s.name: s for s in symbols}
+        self._ticks = ticks
+        self.selected = []
+        self.now = now
+
+    def symbols_get(self, group=None):
+        if group is None:
+            return list(self._symbols)
+        if group.endswith("*"):
+            prefix = group[:-1]
+            return [s for s in self._symbols if s.name.startswith(prefix)]
+        return [s for s in self._symbols if s.name == group]
+
+    def symbol_info(self, name):
+        return self._by_name.get(name)
+
+    def symbol_select(self, name, enable):
+        if enable:
+            self.selected.append(name)
+            sym = self._by_name.get(name)
+            if sym is not None:
+                sym.visible = True
+        return name in self._by_name
+
+    def symbol_info_tick(self, name):
+        return self._ticks.get(name)
+
+    def copy_rates_from_pos(self, name, timeframe=None, *_):
+        if timeframe == self.TIMEFRAME_H1:
+            return make_h1_breakout_rates("Buy", count=30, end_time=int(self.now - 3660))
+        if timeframe == self.TIMEFRAME_H4:
+            return make_h4_trend_rates("Buy", count=210, end_time=int(self.now - 15000))
+        return self.rates
+
+
+class MarketCatalogTests(unittest.TestCase):
+    LOGIN = "12345678"
+    SERVER = "Exness-MT5Trial"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = Path(self.tmp.name) / "paired.json"
+        self.demo_state = Path(self.tmp.name) / "demo-state.json"
+        self.now = 1_736_330_460.0
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _make_symbol(self, name, desc, path, base, profit, *, visible=False, trade_mode=4, digits=5, point=0.00001):
+        return Row(
+            name=name,
+            description=desc,
+            path=path,
+            currency_base=base,
+            currency_profit=profit,
+            visible=visible,
+            trade_mode=trade_mode,
+            digits=digits,
+            point=point,
+            trade_stops_level=10,
+            trade_freeze_level=0,
+            trade_tick_value=1.0,
+            trade_tick_size=point,
+            volume_min=0.01,
+            volume_max=100.0,
+            volume_step=0.01,
+            filling_mode=2,
+        )
+
+    def _build_mt5(self):
+        symbols = [
+            self._make_symbol("XAUUSDm", "Gold vs US Dollar", "Metals\\XAUUSDm", "XAU", "USD", digits=2, point=0.01),
+            self._make_symbol("BTCUSDm", "Bitcoin vs US Dollar", "Crypto\\BTCUSDm", "BTC", "USD", digits=2, point=0.01),
+            self._make_symbol("US30m", "Dow Jones Index", "Indices\\US30m", "USD", "USD", digits=1, point=0.1),
+            self._make_symbol("AAPLm", "Apple Stock", "Stocks\\AAPLm", "USD", "USD", digits=2, point=0.01),
+        ]
+        # Add 54 forex symbols so total = 58 (> 50 per page).
+        for i in range(54):
+            symbols.append(self._make_symbol(
+                f"FX{i:02d}USDm", f"Forex Pair {i:02d}", f"Forex\\FX{i:02d}USDm", "EUR", "USD",
+                trade_mode=0 if i == 0 else 4,
+            ))
+        ticks = {}
+        for s in symbols:
+            if s.name == "FX01USDm":
+                ticks[s.name] = Row(bid=1.1000, ask=1.1001, time=self.now - 9999)  # stale quote -> Closed
+            elif s.name == "FX00USDm":
+                ticks[s.name] = Row(bid=1.1000, ask=1.1001, time=self.now - 10)  # trade_mode=0 -> Closed
+            else:
+                ticks[s.name] = Row(bid=1.1000, ask=1.10005, time=self.now - 10)
+        return FakeCatalogMt5(symbols, ticks, now=self.now)
+
+    def test_pagination_search_category_and_open_status_with_58_symbols(self):
+        mt5 = self._build_mt5()
+        app = bridge["create_bridge"](
+            mt5, ORIGIN, allow_demo_trading=True,
+            store_path=self.store, demo_state_path=self.demo_state,
+            news_provider=lambda now: {"updatedAt": now, "events": []},
+            now_fn=lambda: self.now,
+        )
+
+        page1 = call_mcp_tool(app, "list_mt5_markets", {"login": self.LOGIN, "server": self.SERVER, "page": 1})
+        self.assertEqual(page1["total"], 58)
+        self.assertEqual(page1["pageSize"], 50)
+        self.assertEqual(page1["totalPages"], 2)
+        self.assertEqual(len(page1["markets"]), 50)
+
+        page2 = call_mcp_tool(app, "list_mt5_markets", {"login": self.LOGIN, "server": self.SERVER, "page": 2})
+        self.assertEqual(len(page2["markets"]), 8)
+
+        # Search by description ("gold" -> XAUUSDm)
+        gold = call_mcp_tool(app, "list_mt5_markets", {"login": self.LOGIN, "server": self.SERVER, "search": "gold"})
+        self.assertEqual([m["symbol"] for m in gold["markets"]], ["XAUUSDm"])
+        self.assertEqual(gold["markets"][0]["category"], "Metals")
+        self.assertTrue(gold["markets"][0]["open"])
+
+        # Category filter
+        crypto = call_mcp_tool(app, "list_mt5_markets", {"login": self.LOGIN, "server": self.SERVER, "category": "Crypto"})
+        self.assertEqual([m["symbol"] for m in crypto["markets"]], ["BTCUSDm"])
+
+        # Closed checks (trade_mode=0 and stale quote)
+        closed_mode = call_mcp_tool(app, "list_mt5_markets", {"login": self.LOGIN, "server": self.SERVER, "search": "FX00USDm"})
+        self.assertFalse(closed_mode["markets"][0]["tradeAllowed"])
+        self.assertFalse(closed_mode["markets"][0]["open"])
+
+        stale_quote = call_mcp_tool(app, "list_mt5_markets", {"login": self.LOGIN, "server": self.SERVER, "search": "FX01USDm"})
+        self.assertTrue(stale_quote["markets"][0]["tradeAllowed"])
+        self.assertFalse(stale_quote["markets"][0]["open"])
+
+    def test_overview_selects_arbitrary_symbol_and_recs_cap_at_20(self):
+        mt5 = self._build_mt5()
+        app = bridge["create_bridge"](
+            mt5, ORIGIN, allow_demo_trading=True,
+            store_path=self.store, demo_state_path=self.demo_state,
+            news_provider=lambda now: {"updatedAt": now, "events": []},
+            now_fn=lambda: self.now,
+        )
+        ov = call_mcp_tool(app, "get_mt5_overview", {"login": self.LOGIN, "server": self.SERVER, "pair": "XAUUSDm", "period": "1H"})
+        self.assertEqual(ov["market"]["symbol"], "XAUUSDm")
+        self.assertIn("XAUUSDm", mt5.selected)
+
+        # Recommendations cap requested symbols at 20.
+        many = [f"FX{i:02d}USDm" for i in range(30)]
+        recs = call_mcp_tool(app, "get_market_recommendations", {"login": self.LOGIN, "server": self.SERVER, "symbols": many})
+        self.assertEqual(len(recs["markets"]) + len(recs["skippedUnoffered"]), 20)
+
+
 if __name__ == "__main__":
     unittest.main()

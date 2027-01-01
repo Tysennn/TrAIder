@@ -1,7 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
-import type { Pair, Period } from '@/lib/forex'
+import type { Period } from '@/lib/forex'
 
 const endpoint = 'http://127.0.0.1:8765/mcp'
 const pairEndpoint = 'http://127.0.0.1:8765/pair'
@@ -98,6 +98,27 @@ export type MarketRecommendationItem = {
   newsStatus: string
   currencies: string[]
   reasons: string[]
+}
+export type Mt5MarketCategory = 'All' | 'Forex' | 'Metals' | 'Crypto' | 'Indices' | 'Stocks' | 'Other'
+export type Mt5CatalogItem = {
+  symbol: string
+  description: string
+  category: Exclude<Mt5MarketCategory, 'All'>
+  tradeAllowed: boolean
+  open: boolean
+}
+export type Mt5CatalogPage = {
+  markets: Mt5CatalogItem[]
+  total: number
+  page: number
+  pageSize: number
+  totalPages: number
+  categories: Mt5MarketCategory[]
+}
+export type MyMarket = {
+  symbol: string
+  description?: string
+  category?: Exclude<Mt5MarketCategory, 'All'>
 }
 export type MarketRecommendations = {
   activeSymbol: string
@@ -397,7 +418,7 @@ export function useMt5Connection() {
     }
   }
 
-  const readOverview = useCallback(async (pair: Pair, period: Period, signal: AbortSignal): Promise<Mt5Overview> => {
+  const readOverview = useCallback(async (pair: string, period: Period, signal: AbortSignal): Promise<Mt5Overview> => {
     const active = session.current
     if (!active) throw new Error('Connect your MT5 account to load market data.')
     const { login, server, token, protocol } = active
@@ -529,18 +550,49 @@ export function useMt5Connection() {
     return (result && typeof result === 'object' ? result : { status: 'unknown', message: 'Unexpected reset response.' }) as DemoActionResult
   }, [])
 
-  const getMarketRecommendations = useCallback(async (signal?: AbortSignal): Promise<MarketRecommendations> => {
+  const getMarketRecommendations = useCallback(async (symbols?: string[], signal?: AbortSignal): Promise<MarketRecommendations> => {
     const active = session.current
     if (!active) throw new Error('Connect your MT5 account first.')
     const { login, server, token, protocol } = active
     const combined = signal
       ? AbortSignal.any([signal, active.signal, AbortSignal.timeout(18000)])
       : AbortSignal.any([active.signal, AbortSignal.timeout(18000)])
-    const result = await callTool('get_market_recommendations', { login, server }, token, combined, protocol)
+    const args: Record<string, unknown> = { login, server }
+    if (symbols && symbols.length > 0) args.symbols = symbols.slice(0, 20)
+    const result = await callTool('get_market_recommendations', args, token, combined, protocol)
     if (!result || typeof result !== 'object' || !Array.isArray((result as Partial<MarketRecommendations>).markets)) {
       throw new Error('Restart the latest MT5 bridge to load market recommendations.')
     }
     return result as MarketRecommendations
+  }, [])
+
+  const listMt5Markets = useCallback(async (
+    params: { search?: string; category?: string; page?: number },
+    signal?: AbortSignal,
+  ): Promise<Mt5CatalogPage> => {
+    const active = session.current
+    if (!active) throw new Error('Connect your MT5 account first.')
+    const { login, server, token, protocol } = active
+    const combined = signal
+      ? AbortSignal.any([signal, active.signal, AbortSignal.timeout(15000)])
+      : AbortSignal.any([active.signal, AbortSignal.timeout(15000)])
+    const result = await callTool(
+      'list_mt5_markets',
+      {
+        login,
+        server,
+        search: params.search ?? '',
+        category: params.category ?? 'All',
+        page: params.page ?? 1,
+      },
+      token,
+      combined,
+      protocol,
+    )
+    if (!result || typeof result !== 'object' || !Array.isArray((result as Partial<Mt5CatalogPage>).markets)) {
+      throw new Error('UPDATE_BRIDGE_REQUIRED')
+    }
+    return result as Mt5CatalogPage
   }, [])
 
   const setDemoSymbol = useCallback(async (symbol: string): Promise<DemoActionResult> => {
@@ -629,6 +681,7 @@ export function useMt5Connection() {
     stopDemoBot,
     resetDrawdownHalt,
     getMarketRecommendations,
+    listMt5Markets,
     setDemoSymbol,
     checkBridgeUpdate,
     updateBridge,
@@ -643,8 +696,8 @@ export function useMt5Connection() {
   }
 }
 
-export function useMt5Overview(connected: boolean, pair: Pair, period: Period, read: ReturnType<typeof useMt5Connection>['readOverview']) {
-  const [result, setResult] = useState<{ pair: Pair; period: Period; data?: Mt5Overview; error?: string; updating: boolean } | null>(null)
+export function useMt5Overview(connected: boolean, pair: string, period: Period, read: ReturnType<typeof useMt5Connection>['readOverview']) {
+  const [result, setResult] = useState<{ pair: string; period: Period; data?: Mt5Overview; error?: string; updating: boolean } | null>(null)
   useEffect(() => {
     if (!connected) {
       setResult(null)
@@ -697,7 +750,7 @@ export function Mt5ConnectedCard({ account, openSetup }: { account: Verified; op
   </section>
 }
 
-export function Mt5Setup({ connection, paired, savedAccount, bridgeStatus, connect, disconnect, forgetBrowser, checkBridgeUpdate, updateBridge }: Omit<ReturnType<typeof useMt5Connection>, 'readOverview' | 'readDemoState' | 'placeDemoOrder' | 'closeDemoPosition' | 'setDemoOrdersBlocked' | 'startDemoBot' | 'stopDemoBot' | 'resetDrawdownHalt' | 'getMarketRecommendations' | 'setDemoSymbol'>) {
+export function Mt5Setup({ connection, paired, savedAccount, bridgeStatus, connect, disconnect, forgetBrowser, checkBridgeUpdate, updateBridge }: Omit<ReturnType<typeof useMt5Connection>, 'readOverview' | 'readDemoState' | 'placeDemoOrder' | 'closeDemoPosition' | 'setDemoOrdersBlocked' | 'startDemoBot' | 'stopDemoBot' | 'resetDrawdownHalt' | 'getMarketRecommendations' | 'listMt5Markets' | 'setDemoSymbol'>) {
   const [origin, setOrigin] = useState('')
   const [login, setLogin] = useState('')
   const [server, setServer] = useState('')

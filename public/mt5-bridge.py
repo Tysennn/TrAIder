@@ -25,7 +25,7 @@ HOST = "127.0.0.1"
 PORT = 8765
 MCP_PATH = "/mcp"
 PAIR_PATH = "/pair"
-BRIDGE_VERSION = "2.2.0"
+BRIDGE_VERSION = "2.3.0"
 MAX_UPDATE_BODY_BYTES = 512 * 1024
 MAX_PAIR_BODY_BYTES = 256
 PAIR_TIMEOUT_SECONDS = 60.0
@@ -56,6 +56,9 @@ SYMBOL_CURRENCIES: dict[str, tuple[str, ...]] = {
 }
 BACKTESTED_SYMBOLS = frozenset({"EURUSDm"})
 MAX_SPREAD_PCT_OF_STOP = 10.0
+MAX_RECOMMENDATION_SYMBOLS = 20
+MARKETS_PAGE_SIZE = 50
+MARKET_CATEGORIES = ("Forex", "Metals", "Crypto", "Indices", "Stocks", "Other")
 DEMO_LOT_SIZE = 0.01  # Fallback display only; actual lot is dynamically calculated from equity.
 MAX_LOT_SIZE = 0.10
 MAX_OPEN_POSITIONS = 1
@@ -624,15 +627,24 @@ def read_overview(mt5, account, pair: str, period: str) -> dict[str, Any]:
         **summarize_deals(deals, digits), "currency": account.currency, "digits": digits,
     }
 
-    base, quote = pair.split("/")
-    stem = base + quote
-    symbols = mt5.symbols_get(group=f"{stem}*")
-    candidates = [symbol for symbol in (symbols or ()) if symbol.currency_base == base
-                  and symbol.currency_profit == quote]
-    if not candidates:
+    symbol = None
+    if "/" in pair:
+        base, quote = pair.split("/", 1)
+        stem = base + quote
+        symbols = mt5.symbols_get(group=f"{stem}*")
+        candidates = [item for item in (symbols or ()) if item.currency_base == base
+                      and item.currency_profit == quote]
+        if candidates:
+            symbol = min(candidates, key=lambda item: (item.name != stem, not item.visible, len(item.name), item.name))
+    else:
+        symbol = _get_symbol_for_trading(mt5, pair)
+        if symbol is None:
+            symbols = mt5.symbols_get(group=pair)
+            if symbols:
+                symbol = symbols[0]
+    if symbol is None:
         return {"performance": performance, "market": None}
-    symbol = min(candidates, key=lambda item: (item.name != stem, not item.visible, len(item.name), item.name))
-    if not symbol.visible and not mt5.symbol_select(symbol.name, True):
+    if not getattr(symbol, "visible", True) and not mt5.symbol_select(symbol.name, True):
         return {"performance": performance, "market": None}
     tick = mt5.symbol_info_tick(symbol.name)
     bid_ask = None
@@ -648,6 +660,111 @@ def read_overview(mt5, account, pair: str, period: str) -> dict[str, Any]:
     return {"performance": performance, "market": {"symbol": symbol.name, "digits": int(symbol.digits),
             "bidAsk": bid_ask,
             "candles": sorted(candles, key=lambda bar: bar["time"])}}
+
+
+def classify_symbol_category(symbol_info) -> str:
+    """Classify an MT5 symbol into Forex, Metals, Crypto, Indices, Stocks, or Other."""
+    path = str(getattr(symbol_info, "path", "") or "").lower()
+    name = str(getattr(symbol_info, "name", "") or "").upper()
+    desc = str(getattr(symbol_info, "description", "") or "").lower()
+    base = str(getattr(symbol_info, "currency_base", "") or "").upper()
+    haystack = f"{path} {desc}"
+
+    if any(tok in haystack for tok in ("crypto", "bitcoin", "ethereum", "litecoin", "ripple", "solana", "dogecoin")) or base in ("BTC", "ETH", "LTC", "XRP", "SOL", "DOGE", "BNB", "ADA"):
+        return "Crypto"
+    if any(tok in haystack for tok in ("metal", "gold", "silver", "platinum", "palladium")) or base in ("XAU", "XAG", "XPT", "XPD") or name.startswith(("XAU", "XAG", "XPT", "XPD")):
+        return "Metals"
+    if any(tok in haystack for tok in ("index", "indices", "indicies", "nasdaq", "s&p", "dow jones", "ftse", "dax", "nikkei", "hang seng")) or any(name.startswith(p) for p in ("US30", "US500", "USTEC", "UK100", "DE30", "DE40", "JP225", "FR40", "HK50", "DXY")):
+        return "Indices"
+    if any(tok in haystack for tok in ("stock", "share", "equit")):
+        return "Stocks"
+    if "forex" in haystack or "fx" in path.split("\\") or (
+        len(name) >= 6
+        and base in ("EUR", "GBP", "USD", "JPY", "AUD", "NZD", "CAD", "CHF")
+        and str(getattr(symbol_info, "currency_profit", "") or "").upper() in ("EUR", "GBP", "USD", "JPY", "AUD", "NZD", "CAD", "CHF")
+    ):
+        return "Forex"
+    return "Other"
+
+
+def list_mt5_markets_inner(
+    mt5,
+    *,
+    search: str = "",
+    category: str = "All",
+    page: int = 1,
+    page_size: int = MARKETS_PAGE_SIZE,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Read-only paginated catalog of all MT5 symbols offered by the connected account."""
+    ts = float(now if now is not None else time.time())
+    all_symbols = mt5.symbols_get() or ()
+    needle = search.strip().lower()
+    cat_filter = category.strip() if category else "All"
+
+    matched: list[tuple[Any, str]] = []
+    for item in all_symbols:
+        name = str(getattr(item, "name", "") or "")
+        if not name:
+            continue
+        desc = str(getattr(item, "description", "") or "")
+        if needle and needle not in name.lower() and needle not in desc.lower():
+            continue
+        cat = classify_symbol_category(item)
+        if cat_filter and cat_filter != "All" and cat != cat_filter:
+            continue
+        matched.append((item, cat))
+
+    matched.sort(key=lambda pair: str(getattr(pair[0], "name", "")).upper())
+    total = len(matched)
+    safe_page_size = max(1, min(int(page_size), 50))
+    total_pages = max(1, math.ceil(total / safe_page_size)) if total else 1
+    safe_page = max(1, min(int(page), total_pages))
+    start = (safe_page - 1) * safe_page_size
+    slice_items = matched[start : start + safe_page_size]
+
+    markets: list[dict[str, Any]] = []
+    for item, cat in slice_items:
+        sym_name = str(item.name)
+        if not getattr(item, "visible", True):
+            try:
+                mt5.symbol_select(sym_name, True)
+            except Exception:
+                pass
+        trade_mode = getattr(item, "trade_mode", 4)
+        trade_allowed = trade_mode != 0
+        tick = None
+        try:
+            tick = mt5.symbol_info_tick(sym_name)
+        except Exception:
+            tick = None
+        quote_fresh = False
+        if (tick is not None
+                and math.isfinite(_safe_float(getattr(tick, "bid", math.nan), math.nan))
+                and math.isfinite(_safe_float(getattr(tick, "ask", math.nan), math.nan))
+                and 0 < float(tick.bid) <= float(tick.ask)):
+            tick_time = getattr(tick, "time", None)
+            if isinstance(tick_time, (int, float)) and not isinstance(tick_time, bool) and tick_time > 0:
+                quote_fresh = (ts - float(tick_time)) <= 300.0
+            else:
+                quote_fresh = True
+        is_open = bool(trade_allowed and quote_fresh)
+        markets.append({
+            "symbol": sym_name,
+            "description": str(getattr(item, "description", "") or sym_name)[:120],
+            "category": cat,
+            "tradeAllowed": bool(trade_allowed),
+            "open": is_open,
+        })
+
+    return {
+        "markets": markets,
+        "total": total,
+        "page": safe_page,
+        "pageSize": safe_page_size,
+        "totalPages": total_pages,
+        "categories": ["All", *MARKET_CATEGORIES],
+    }
 
 
 def _safe_float(value: Any, default: float = 0.0) -> float:
@@ -1055,16 +1172,20 @@ def evaluate_market_recommendations(
     *,
     now: float,
     active_symbol: str = DEFAULT_DEMO_SYMBOL,
+    symbols: list[str] | tuple[str, ...] | None = None,
     news_provider: Callable[[float], dict[str, Any]] | None = None,
     news_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Read-only scanner across supported MT5 symbols ranked by lowest spread % of stop."""
+    """Read-only scanner across selected MT5 symbols (up to 20) ranked by lowest spread % of stop."""
     equity = _safe_float(getattr(account, "equity", 0.0), 0.0)
     max_risk_money = equity * MAX_RISK_PER_TRADE_PCT
     markets: list[dict[str, Any]] = []
     skipped_unoffered: list[str] = []
 
-    for sym in RECOMMENDATION_SYMBOLS:
+    raw_symbols = list(symbols) if symbols is not None else list(RECOMMENDATION_SYMBOLS)
+    scan_symbols = list(dict.fromkeys(s.strip() for s in raw_symbols if isinstance(s, str) and s.strip()))[:MAX_RECOMMENDATION_SYMBOLS]
+
+    for sym in scan_symbols:
         info = _get_symbol_for_trading(mt5, sym)
         if info is None:
             skipped_unoffered.append(sym)
@@ -2221,11 +2342,35 @@ def create_bridge(
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False))
     def get_mt5_overview(login: str, server: str, pair: str, period: str) -> dict[str, Any]:
         """Read recent price bars and account-wide closed-position totals from the verified MT5 account."""
-        if pair not in PAIRS or period not in TIMEFRAMES:
+        clean_pair = pair.strip() if isinstance(pair, str) else ""
+        if not clean_pair or len(clean_pair) > 64 or period not in TIMEFRAMES:
             return {"status": "invalid_market"}
         with terminal_lock:
             return verify_account(mt5, login.strip(), server.strip(),
-                                  lambda account: read_overview(mt5, account, pair, period))
+                                  lambda account: read_overview(mt5, account, clean_pair, period))
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False))
+    def list_mt5_markets(
+        login: str,
+        server: str,
+        search: str = "",
+        category: str = "All",
+        page: int = 1,
+    ) -> dict[str, Any]:
+        """Read-only paginated list of all MT5 symbols offered by the connected account."""
+        safe_page = page if isinstance(page, int) and not isinstance(page, bool) else 1
+        with terminal_lock:
+            return verify_account(
+                mt5, login.strip(), server.strip(),
+                lambda _account: list_mt5_markets_inner(
+                    mt5,
+                    search=search if isinstance(search, str) else "",
+                    category=category if isinstance(category, str) else "All",
+                    page=safe_page,
+                    page_size=MARKETS_PAGE_SIZE,
+                    now=now_fn(),
+                ),
+            )
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False))
     def get_demo_trading_state(login: str, server: str) -> dict[str, Any]:
@@ -2260,8 +2405,8 @@ def create_bridge(
             return verify_account(mt5, clean_login, clean_server, read)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False))
-    def get_market_recommendations(login: str, server: str) -> dict[str, Any]:
-        """Read-only scan of supported symbols ranked by lowest spread % of 1.5x H1 ATR stop."""
+    def get_market_recommendations(login: str, server: str, symbols: list[str] | None = None) -> dict[str, Any]:
+        """Read-only scan of selected symbols (up to 20) ranked by lowest spread % of 1.5x H1 ATR stop."""
         clean_login = login.strip()
         clean_server = server.strip()
         now = now_fn()
@@ -2274,6 +2419,7 @@ def create_bridge(
                     mt5, account,
                     now=now,
                     active_symbol=symbol_state["current"],
+                    symbols=symbols,
                     news_provider=news_provider,
                     news_path=resolved_news_path,
                 ),
@@ -2285,8 +2431,8 @@ def create_bridge(
         clean_login = login.strip()
         clean_server = server.strip()
         clean_symbol = symbol.strip()
-        if clean_symbol not in RECOMMENDATION_SYMBOLS:
-            return {"status": "invalid_symbol", "message": f"Symbol {clean_symbol} is not in the allowed list."}
+        if not clean_symbol or len(clean_symbol) > 64:
+            return {"status": "invalid_symbol", "message": "Invalid symbol name."}
         if bot.snapshot()["running"]:
             return {"status": "bot_running", "message": "Stop the bot before switching markets."}
 

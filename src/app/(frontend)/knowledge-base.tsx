@@ -21,7 +21,8 @@ const field = 'mt-1.5 block min-h-11 w-full rounded-lg border border-line bg-can
 const primaryBtn = 'inline-flex min-h-11 items-center justify-center gap-2 rounded-lg bg-workspace-lavender px-4 text-sm font-bold text-workspace-on-lavender hover:bg-workspace-lavender-hover disabled:opacity-60'
 const secondaryBtn = 'inline-flex min-h-10 items-center justify-center gap-1.5 rounded-lg border border-line bg-[#3c3a37] px-3 text-xs font-semibold text-ink hover:border-violet/60 hover:bg-[#494642]'
 
-export default function KnowledgeBase({ selectedPair }: { selectedPair: ScopePair }) {
+export default function KnowledgeBase({ selectedPair, availablePairs }: { selectedPair: ScopePair; availablePairs?: readonly string[] }) {
+  const pairOptions = availablePairs && availablePairs.length ? ['ALL', ...availablePairs] : [...scopePairs]
   const [tab, setTab] = useState<'stats' | 'patterns'>('stats')
   const [stats, setStats] = useState<MarketStatItem[]>([])
   const [patterns, setPatterns] = useState<MarketPatternItem[]>([])
@@ -212,7 +213,7 @@ export default function KnowledgeBase({ selectedPair }: { selectedPair: ScopePai
         <div className="grid gap-3 sm:grid-cols-3">
           <label className="block text-sm font-medium text-muted">Pair
             <select value={statPair} onChange={(e) => setStatPair(e.target.value as ScopePair)} className={field}>
-              {scopePairs.map((item) => <option key={item} value={item}>{item}</option>)}
+              {pairOptions.map((item) => <option key={item} value={item}>{item}</option>)}
             </select>
           </label>
           <label className="block text-sm font-medium text-muted">Category

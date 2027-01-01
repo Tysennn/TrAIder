@@ -49,7 +49,8 @@ function makeRequestId(): string {
 export function useDemoDeskData(
   connected: boolean,
   readDemoState: (signal: AbortSignal) => Promise<DemoTradingState>,
-  getMarketRecommendations: (signal?: AbortSignal) => Promise<MarketRecommendations>,
+  getMarketRecommendations: (symbols?: string[], signal?: AbortSignal) => Promise<MarketRecommendations>,
+  recommendationSymbols?: string[],
 ) {
   const [state, setState] = useState<DemoTradingState | null>(null)
   const [recs, setRecs] = useState<MarketRecommendations | null>(null)
@@ -57,6 +58,7 @@ export function useDemoDeskData(
   const [recsError, setRecsError] = useState('')
   const [updating, setUpdating] = useState(false)
   const [staleError, setStaleError] = useState('')
+  const symbolsKey = (recommendationSymbols ?? []).slice(0, 20).join(',')
 
   const refresh = useCallback(async (signal: AbortSignal) => {
     setUpdating(true)
@@ -78,7 +80,8 @@ export function useDemoDeskData(
   const refreshRecs = useCallback(async (signal?: AbortSignal) => {
     setRecsLoading(true)
     try {
-      const next = await getMarketRecommendations(signal)
+      const list = symbolsKey ? symbolsKey.split(',').filter(Boolean).slice(0, 20) : undefined
+      const next = await getMarketRecommendations(list, signal)
       if (!signal?.aborted) {
         setRecs(next)
         setRecsError('')
@@ -90,7 +93,7 @@ export function useDemoDeskData(
     } finally {
       if (!signal?.aborted) setRecsLoading(false)
     }
-  }, [getMarketRecommendations])
+  }, [getMarketRecommendations, symbolsKey])
 
   useEffect(() => {
     if (!connected) {
