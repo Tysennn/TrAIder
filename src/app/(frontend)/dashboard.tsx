@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from 'react'
 import { signOut } from './auth-actions'
 import DemoTradingDesk, { MarketRecommendationPanel, Mt5DealsSection, useDemoDeskData } from './demo-trading-desk'
 import KnowledgeBase from './knowledge-base'
-import MarketsBrowser from './markets-browser'
+import { MarketSearchBar, MyMarketsSection } from './markets-browser'
 import StrategyChat from './strategy-chat'
 import { useWorkspaceTheme, type Theme } from './workspace-theme'
 import { Mt5Setup, useMt5Connection, useMt5Overview, type Mt5CatalogItem, type Mt5Market, type Mt5Performance, type MyMarket } from './mt5'
@@ -619,16 +619,14 @@ export default function HomePage({ displayName }: { displayName?: string }) {
           <Mt5DealsSection connected={connected} account={account} state={desk.state}/>
         </div>}
         {view === 'Markets' && <div className="grid gap-4">
+          <MarketSearchBar connected={connected} myMarkets={myMarkets} listMt5Markets={mt5.listMt5Markets} onAddMarket={addMarket}/>
           <MarketRecommendationPanel connected={connected} account={account} desk={desk} setDemoSymbol={mt5.setDemoSymbol}/>
-          <MarketsBrowser
-            connected={connected}
+          <MyMarketsSection
             myMarkets={myMarkets}
             selectedSymbol={pair}
             activeBotSymbol={activeBotSymbol}
             openPositionSymbols={openPositionSymbols}
             unavailableSymbols={unavailableSymbols}
-            listMt5Markets={mt5.listMt5Markets}
-            onAddMarket={addMarket}
             onRemoveMarket={removeMarket}
             onOpenOnTrade={(sym) => { choosePair(sym); changeView('Trade') }}
           />
