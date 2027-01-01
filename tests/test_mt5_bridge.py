@@ -631,8 +631,18 @@ class DemoTradingTests(unittest.TestCase):
         res_news = call_mcp_tool(app_news, "place_demo_order", {"login": self.LOGIN, "server": self.SERVER, "side": "Buy", "request_id": "n1"})
         self.assertEqual(res_news["status"], "news_blocked")
 
-        # Unavailable news fails closed.
-        app_missing = self.make_bridge(mt5, news_provider=None)
+        # Unavailable news fails closed (use an isolated missing news file path).
+        missing_news = Path(self.tmp.name) / "missing-news.json"
+        app_missing = bridge["create_bridge"](
+            mt5,
+            ORIGIN,
+            allow_demo_trading=True,
+            store_path=self.store,
+            demo_state_path=self.demo_state,
+            news_provider=None,
+            news_path=missing_news,
+            now_fn=lambda: self.now,
+        )
         res_missing = call_mcp_tool(app_missing, "place_demo_order", {"login": self.LOGIN, "server": self.SERVER, "side": "Buy", "request_id": "n2"})
         self.assertEqual(res_missing["status"], "news_blocked")
         self.assertEqual(mt5.send_calls, [])
@@ -1074,6 +1084,183 @@ class BridgeUpdateTests(unittest.TestCase):
         self.assertFalse(app_ok._bot.snapshot()["running"])
         self.assertEqual(self.target.read_bytes(), newer)
         self.assertTrue(restarted.wait(timeout=2.0))
+
+
+class FakeMultiSymbolMt5(FakeMt5):
+    def __init__(self, symbols_cfg, *, now, trade_mode=0, equity=10000.0, positions=None):
+        super().__init__(trade_mode=trade_mode, equity=equity, balance=equity, positions=positions)
+        self.symbols_cfg = symbols_cfg
+        self.now = now
+
+    def symbol_info(self, name):
+        cfg = self.symbols_cfg.get(name)
+        if cfg is None:
+            return None
+        return Row(
+            name=name,
+            visible=True,
+            digits=cfg.get("digits", 5),
+            point=cfg.get("point", 0.00001),
+            trade_stops_level=cfg.get("stops_level", 10),
+            trade_freeze_level=0,
+            trade_tick_value=cfg.get("tick_value", 1.0),
+            trade_tick_size=cfg.get("tick_size", cfg.get("point", 0.00001)),
+            volume_min=cfg.get("volume_min", 0.01),
+            volume_max=cfg.get("volume_max", 100.0),
+            volume_step=cfg.get("volume_step", 0.01),
+            filling_mode=2,
+            trade_mode=cfg.get("trade_mode", 4),
+        )
+
+    def symbol_info_tick(self, name):
+        cfg = self.symbols_cfg.get(name)
+        if cfg is None:
+            return None
+        return Row(bid=cfg["bid"], ask=cfg["ask"], time=cfg.get("tick_time", self.now - 10))
+
+    def copy_rates_from_pos(self, name, timeframe=None, *_):
+        cfg = self.symbols_cfg.get(name)
+        if cfg is None:
+            return None
+        if timeframe == self.TIMEFRAME_H1:
+            return cfg["h1"]
+        if timeframe == self.TIMEFRAME_H4:
+            return cfg["h4"]
+        return self.rates
+
+
+class MarketRecommendationTests(unittest.TestCase):
+    LOGIN = "12345678"
+    SERVER = "Exness-MT5Trial"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = Path(self.tmp.name) / "paired.json"
+        self.demo_state = Path(self.tmp.name) / "demo-state.json"
+        self.latest_h1 = 1_736_326_800
+        self.latest_h4 = 1_736_316_000
+        self.now = float(self.latest_h1 + 3600 + 60)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _base_cfg(self, *, spread=0.00005, trade_mode=4, tick_value=1.0, volume_min=0.01, h1_end=None, h4_end=None):
+        return {
+            "bid": 1.10000,
+            "ask": 1.10000 + spread,
+            "trade_mode": trade_mode,
+            "tick_value": tick_value,
+            "volume_min": volume_min,
+            "h1": make_h1_breakout_rates("Buy", count=30, end_time=h1_end if h1_end is not None else self.latest_h1),
+            "h4": make_h4_trend_rates("Buy", count=210, end_time=h4_end if h4_end is not None else self.latest_h4),
+        }
+
+    def test_ranks_qualified_rejects_bad_markets_and_skips_unoffered(self):
+        symbols_cfg = {
+            # Qualified, higher spread
+            "EURUSDm": self._base_cfg(spread=0.00008),
+            # Qualified, lowest spread -> should be ranked #1
+            "AUDUSDm": self._base_cfg(spread=0.00003),
+            # Spread > 10% of stop
+            "GBPUSDm": self._base_cfg(spread=0.00050),
+            # Market closed
+            "USDCADm": self._base_cfg(trade_mode=0),
+            # Stale H1 candles
+            "USDJPYm": self._base_cfg(h1_end=self.latest_h1 - 5 * 3600),
+            # High-impact XAU/USD news blocked (via news_provider below)
+            "XAUUSDm": self._base_cfg(spread=0.00004),
+            # BTCUSDm omitted -> skippedUnoffered
+        }
+        mt5 = FakeMultiSymbolMt5(symbols_cfg, now=self.now, equity=1000.0)
+        app = bridge["create_bridge"](
+            mt5,
+            ORIGIN,
+            allow_demo_trading=True,
+            store_path=self.store,
+            demo_state_path=self.demo_state,
+            news_provider=lambda now: {
+                "updatedAt": now,
+                "events": [{"currency": "XAU", "impact": "high", "time": now + 600, "title": "Gold Shock"}],
+            },
+            now_fn=lambda: self.now,
+        )
+        res = call_mcp_tool(app, "get_market_recommendations", {"login": self.LOGIN, "server": self.SERVER})
+        self.assertEqual([m["symbol"] for m in res["recommended"]], ["AUDUSDm", "EURUSDm"])
+        self.assertEqual(res["skippedUnoffered"], ["BTCUSDm"])
+        self.assertTrue(res["summary"].startswith("Recommended: AUDUSDm"))
+
+        by_sym = {m["symbol"]: m for m in res["markets"]}
+        self.assertFalse(by_sym["AUDUSDm"]["backtested"])
+        self.assertTrue(by_sym["EURUSDm"]["backtested"])
+        self.assertFalse(by_sym["GBPUSDm"]["qualifies"])
+        self.assertIn("Spread", " ".join(by_sym["GBPUSDm"]["reasons"]))
+        self.assertFalse(by_sym["USDCADm"]["qualifies"])
+        self.assertFalse(by_sym["USDJPYm"]["qualifies"])
+        self.assertFalse(by_sym["XAUUSDm"]["qualifies"])
+        self.assertFalse(by_sym["XAUUSDm"]["newsAllowed"])
+
+    def test_returns_do_not_trade_now_when_none_qualify(self):
+        symbols_cfg = {
+            "EURUSDm": self._base_cfg(spread=0.00080),
+            "GBPUSDm": self._base_cfg(trade_mode=0),
+        }
+        mt5 = FakeMultiSymbolMt5(symbols_cfg, now=self.now, equity=100.0)
+        app = bridge["create_bridge"](
+            mt5,
+            ORIGIN,
+            allow_demo_trading=True,
+            store_path=self.store,
+            demo_state_path=self.demo_state,
+            news_provider=lambda now: {"updatedAt": now, "events": []},
+            now_fn=lambda: self.now,
+        )
+        res = call_mcp_tool(app, "get_market_recommendations", {"login": self.LOGIN, "server": self.SERVER})
+        self.assertEqual(res["recommended"], [])
+        self.assertEqual(res["summary"], "Do not trade now")
+
+    def test_switch_symbol_guards_and_blocks_bot_on_unbacktested_symbol(self):
+        symbols_cfg = {
+            "EURUSDm": self._base_cfg(),
+            "GBPUSDm": self._base_cfg(),
+        }
+        mt5 = FakeMultiSymbolMt5(symbols_cfg, now=self.now, equity=10000.0)
+        app = bridge["create_bridge"](
+            mt5,
+            ORIGIN,
+            allow_demo_trading=True,
+            store_path=self.store,
+            demo_state_path=self.demo_state,
+            news_provider=lambda now: {"updatedAt": now, "events": []},
+            now_fn=lambda: self.now,
+        )
+
+        # Refuse switch when bot is running.
+        app._bot._running = True
+        r_run = call_mcp_tool(app, "set_demo_symbol", {"login": self.LOGIN, "server": self.SERVER, "symbol": "GBPUSDm"})
+        self.assertEqual(r_run["status"], "bot_running")
+        app._bot._running = False
+
+        # Refuse switch when a bot position is open.
+        mt5.positions = [Row(ticket=111, symbol="EURUSDm", type=0, volume=0.01, magic=bridge["BOT_MAGIC"])]
+        r_pos = call_mcp_tool(app, "set_demo_symbol", {"login": self.LOGIN, "server": self.SERVER, "symbol": "GBPUSDm"})
+        self.assertEqual(r_pos["status"], "position_open")
+        mt5.positions = []
+
+        # Allow switch when bot stopped and flat.
+        r_ok = call_mcp_tool(app, "set_demo_symbol", {"login": self.LOGIN, "server": self.SERVER, "symbol": "GBPUSDm"})
+        self.assertEqual(r_ok["status"], "ok")
+        self.assertFalse(r_ok["backtested"])
+        self.assertFalse(app._bot.snapshot()["running"])
+
+        # Refuse starting bot on unbacktested symbol.
+        r_start = call_mcp_tool(app, "start_demo_bot", {"login": self.LOGIN, "server": self.SERVER})
+        self.assertEqual(r_start["status"], "not_backtested")
+        self.assertFalse(app._bot.snapshot()["running"])
+
+        # Active state reflects GBPUSDm and backtested=False.
+        st = call_mcp_tool(app, "get_demo_trading_state", {"login": self.LOGIN, "server": self.SERVER})
+        self.assertEqual(st["symbol"], "GBPUSDm")
+        self.assertFalse(st["backtested"])
 
 
 if __name__ == "__main__":

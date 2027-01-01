@@ -36,6 +36,26 @@ SCOPE_DEMO_TRADING = "demo_trading"
 
 BOT_MAGIC = 20261231
 DEFAULT_DEMO_SYMBOL = "EURUSDm"
+RECOMMENDATION_SYMBOLS = (
+    "EURUSDm",
+    "GBPUSDm",
+    "AUDUSDm",
+    "USDCADm",
+    "USDJPYm",
+    "XAUUSDm",
+    "BTCUSDm",
+)
+SYMBOL_CURRENCIES: dict[str, tuple[str, ...]] = {
+    "EURUSDm": ("EUR", "USD"),
+    "GBPUSDm": ("GBP", "USD"),
+    "AUDUSDm": ("AUD", "USD"),
+    "USDCADm": ("USD", "CAD"),
+    "USDJPYm": ("USD", "JPY"),
+    "XAUUSDm": ("XAU", "USD"),
+    "BTCUSDm": ("BTC", "USD"),
+}
+BACKTESTED_SYMBOLS = frozenset({"EURUSDm"})
+MAX_SPREAD_PCT_OF_STOP = 10.0
 DEMO_LOT_SIZE = 0.01  # Fallback display only; actual lot is dynamically calculated from equity.
 MAX_LOT_SIZE = 0.10
 MAX_OPEN_POSITIONS = 1
@@ -974,33 +994,44 @@ class _NewsCalendarRefresher:
             return False
 
 
+def _symbol_currencies(symbol: str) -> tuple[str, ...]:
+    if symbol in SYMBOL_CURRENCIES:
+        return SYMBOL_CURRENCIES[symbol]
+    base = symbol[:3].upper()
+    quote = symbol[3:6].upper()
+    return tuple(dict.fromkeys(c for c in (base, quote) if len(c) == 3))
+
+
 def _check_news_window(
     now: float,
     news_provider: Callable[[float], dict[str, Any]] | None = None,
     news_path: Path | None = None,
+    currencies: tuple[str, ...] = ("EUR", "USD"),
 ) -> tuple[bool, str]:
-    """Return (allowed, message). Fails closed when high-impact EUR/USD news data is unavailable."""
+    """Return (allowed, message). Fails closed when high-impact news data is unavailable."""
+    currency_set = {c.upper() for c in currencies}
+    currency_label = "/".join(sorted(currency_set))
     if news_provider is not None:
         try:
             payload = news_provider(now)
         except Exception:
-            return False, "High-impact news data is unavailable; new entries paused."
+            return False, f"High-impact {currency_label} news data is unavailable; new entries paused."
     else:
         resolved = news_path if news_path is not None else default_news_calendar_path()
         try:
             payload = json.loads(resolved.read_text(encoding="utf-8"))
         except (FileNotFoundError, OSError, json.JSONDecodeError, ValueError):
-            return False, "High-impact EUR/USD news calendar is unavailable; new entries paused."
+            return False, f"High-impact {currency_label} news calendar is unavailable; new entries paused."
 
     if not isinstance(payload, dict):
-        return False, "High-impact news data is invalid; new entries paused."
+        return False, f"High-impact {currency_label} news data is invalid; new entries paused."
     updated_at = payload.get("updatedAt")
     events = payload.get("events")
     if (not isinstance(updated_at, (int, float))
             or isinstance(updated_at, bool)
             or (now - float(updated_at)) > NEWS_CACHE_MAX_AGE_SECONDS
             or not isinstance(events, list)):
-        return False, "High-impact EUR/USD news data is stale or unavailable; new entries paused."
+        return False, f"High-impact {currency_label} news data is stale or unavailable; new entries paused."
 
     for event in events:
         if not isinstance(event, dict):
@@ -1008,14 +1039,169 @@ def _check_news_window(
         currency = str(event.get("currency", "")).upper()
         impact = str(event.get("impact", "")).lower()
         event_time = event.get("time")
-        if currency not in ("EUR", "USD") or impact != "high":
+        if currency not in currency_set or impact != "high":
             continue
         if not isinstance(event_time, (int, float)) or isinstance(event_time, bool):
             continue
         if abs(float(event_time) - now) <= NEWS_WINDOW_SECONDS:
             title = str(event.get("title") or f"{currency} high-impact news")
             return False, f"Blocked by news window (±30m): {title}."
-    return True, "News window clear."
+    return True, f"{currency_label} news window clear."
+
+
+def evaluate_market_recommendations(
+    mt5,
+    account,
+    *,
+    now: float,
+    active_symbol: str = DEFAULT_DEMO_SYMBOL,
+    news_provider: Callable[[float], dict[str, Any]] | None = None,
+    news_path: Path | None = None,
+) -> dict[str, Any]:
+    """Read-only scanner across supported MT5 symbols ranked by lowest spread % of stop."""
+    equity = _safe_float(getattr(account, "equity", 0.0), 0.0)
+    max_risk_money = equity * MAX_RISK_PER_TRADE_PCT
+    markets: list[dict[str, Any]] = []
+    skipped_unoffered: list[str] = []
+
+    for sym in RECOMMENDATION_SYMBOLS:
+        info = _get_symbol_for_trading(mt5, sym)
+        if info is None:
+            skipped_unoffered.append(sym)
+            continue
+
+        reasons: list[str] = []
+        trade_mode = getattr(info, "trade_mode", 4)
+        # MetaQuotes SYMBOL_TRADE_MODE_DISABLED == 0
+        market_open = trade_mode != 0
+        if not market_open:
+            reasons.append("Market trading is disabled/closed.")
+
+        tick = mt5.symbol_info_tick(sym)
+        quote_ok = (
+            tick is not None
+            and math.isfinite(_safe_float(getattr(tick, "bid", math.nan), math.nan))
+            and math.isfinite(_safe_float(getattr(tick, "ask", math.nan), math.nan))
+            and 0 < float(tick.bid) <= float(tick.ask)
+        )
+        tick_time = getattr(tick, "time", None) if tick is not None else None
+        if quote_ok and isinstance(tick_time, (int, float)) and not isinstance(tick_time, bool) and tick_time > 0:
+            if (now - float(tick_time)) > 300.0:
+                quote_ok = False
+                reasons.append("Quote is stale (>5 min old).")
+        elif not quote_ok:
+            reasons.append("No valid live bid/ask quote.")
+
+        h1_rates = mt5.copy_rates_from_pos(sym, getattr(mt5, "TIMEFRAME_H1", 16385), 1, MIN_H1_CANDLES)
+        h4_rates = mt5.copy_rates_from_pos(sym, getattr(mt5, "TIMEFRAME_H4", 16388), 1, MIN_H4_CANDLES)
+        h1_fresh = False
+        h4_fresh = False
+        if h1_rates is not None and len(h1_rates) >= ATR_PERIOD + 2:
+            last_h1_time = max(int(b["time"]) for b in h1_rates)
+            h1_fresh = (now - (last_h1_time + H1_SECONDS)) <= MAX_CANDLE_STALE_SECONDS
+            if not h1_fresh:
+                reasons.append("H1 candles are stale.")
+        else:
+            reasons.append("Insufficient H1 candles.")
+
+        if h4_rates is not None and len(h4_rates) >= MIN_H4_CANDLES:
+            last_h4_time = max(int(b["time"]) for b in h4_rates)
+            h4_fresh = (now - (last_h4_time + H4_SECONDS)) <= (2 * H4_SECONDS)
+            if not h4_fresh:
+                reasons.append("H4 candles are stale.")
+        else:
+            reasons.append("Insufficient H4 candles.")
+
+        point = _safe_float(getattr(info, "point", 0.0))
+        stops_level = max(int(getattr(info, "trade_stops_level", 0) or 0), int(getattr(info, "trade_freeze_level", 0) or 0))
+        min_stop_dist = stops_level * point
+        atr = _compute_atr(h1_rates, ATR_PERIOD)
+        spread_price = (float(tick.ask) - float(tick.bid)) if quote_ok else 0.0
+        spread_points = (spread_price / point) if (quote_ok and point > 0) else 0.0
+
+        sl_dist = max(atr * ATR_SL_MULTIPLIER, min_stop_dist) if (atr is not None and atr > 0) else 0.0
+        spread_pct_of_stop: float | None = None
+        if sl_dist > 0 and quote_ok:
+            spread_pct_of_stop = (spread_price / sl_dist) * 100.0
+            if spread_pct_of_stop > MAX_SPREAD_PCT_OF_STOP:
+                reasons.append(f"Spread is {spread_pct_of_stop:.1f}% of stop (max {MAX_SPREAD_PCT_OF_STOP:.0f}%).")
+        elif quote_ok:
+            reasons.append("Cannot compute stop distance (ATR unavailable).")
+
+        volume_min = _safe_float(getattr(info, "volume_min", 0.01), 0.01)
+        tick_value = _safe_float(getattr(info, "trade_tick_value", 0.0))
+        tick_size = _safe_float(getattr(info, "trade_tick_size", point))
+        min_lot_risk: float | None = None
+        within_risk = False
+        if sl_dist > 0 and point > 0 and tick_value > 0 and tick_size > 0 and equity > 0:
+            value_per_price_unit = tick_value / tick_size
+            adverse_cost_price = (spread_points + SLIPPAGE_POINTS) * point
+            loss_per_lot = (sl_dist + adverse_cost_price) * value_per_price_unit + COMMISSION_PER_LOT
+            min_lot_risk = loss_per_lot * volume_min
+            within_risk = min_lot_risk <= max_risk_money
+            if not within_risk:
+                reasons.append(f"Min lot ({volume_min:.2f}) risks {min_lot_risk:.2f} (>1% equity {max_risk_money:.2f}).")
+        else:
+            reasons.append("Missing contract/tick values or equity for risk check.")
+
+        currencies = _symbol_currencies(sym)
+        news_ok, news_msg = _check_news_window(
+            now, news_provider=news_provider, news_path=news_path, currencies=currencies,
+        )
+        if not news_ok:
+            reasons.append(news_msg)
+
+        qualifies = (
+            market_open
+            and quote_ok
+            and h1_fresh
+            and h4_fresh
+            and spread_pct_of_stop is not None
+            and spread_pct_of_stop <= MAX_SPREAD_PCT_OF_STOP
+            and within_risk
+            and news_ok
+        )
+        markets.append({
+            "symbol": sym,
+            "active": sym == active_symbol,
+            "backtested": sym in BACKTESTED_SYMBOLS,
+            "qualifies": qualifies,
+            "open": market_open,
+            "quoteFresh": quote_ok,
+            "h1Fresh": h1_fresh,
+            "h4Fresh": h4_fresh,
+            "spreadPoints": round(spread_points, 1) if quote_ok else None,
+            "spreadPctOfStop": round(spread_pct_of_stop, 2) if spread_pct_of_stop is not None else None,
+            "minLot": volume_min,
+            "minLotRisk": round(min_lot_risk, 2) if min_lot_risk is not None else None,
+            "maxRisk": round(max_risk_money, 2),
+            "withinRisk": within_risk,
+            "newsAllowed": news_ok,
+            "newsStatus": news_msg,
+            "currencies": list(currencies),
+            "reasons": reasons,
+        })
+
+    recommended = sorted(
+        [m for m in markets if m["qualifies"]],
+        key=lambda m: m["spreadPctOfStop"] if m["spreadPctOfStop"] is not None else math.inf,
+    )
+    rejected = [m for m in markets if not m["qualifies"]]
+    return {
+        "activeSymbol": active_symbol,
+        "recommended": recommended,
+        "rejected": rejected,
+        "markets": recommended + rejected,
+        "skippedUnoffered": skipped_unoffered,
+        "summary": (
+            f"Recommended: {recommended[0]['symbol']} ({recommended[0]['spreadPctOfStop']:.2f}% of stop)"
+            if recommended
+            else "Do not trade now"
+        ),
+        "equity": round(equity, 2),
+        "maxRiskMoney": round(max_risk_money, 2),
+        "checkedAt": int(now),
+    }
 
 
 def evaluate_trend_breakout_signal(
@@ -1124,7 +1310,9 @@ def _execute_demo_order(
     if not (SESSION_START_HOUR <= dt_now.hour < SESSION_END_HOUR):
         return {"status": "outside_session", "message": f"New entries allowed only {SESSION_START_HOUR:02d}:00-{SESSION_END_HOUR:02d}:00 UTC."}
 
-    news_ok, news_msg = _check_news_window(now, news_provider=news_provider, news_path=news_path)
+    news_ok, news_msg = _check_news_window(
+        now, news_provider=news_provider, news_path=news_path, currencies=_symbol_currencies(demo_symbol),
+    )
     if not news_ok:
         return {"status": "news_blocked", "message": news_msg}
 
@@ -1797,7 +1985,9 @@ def _read_demo_state_inner(
     peak_dd_pct = max(0.0, (peak_val - equity) / peak_val) if peak_val > 0 else 0.0
     halted_by_dd = bool(state_record.get("haltedByDrawdown", False))
 
-    news_ok, news_msg = _check_news_window(now, news_provider=news_provider, news_path=news_path)
+    news_ok, news_msg = _check_news_window(
+        now, news_provider=news_provider, news_path=news_path, currencies=_symbol_currencies(demo_symbol),
+    )
     calc_lot = 0.0
     money_at_risk = 0.0
     risk_skip_reason: str | None = None
@@ -1827,6 +2017,7 @@ def _read_demo_state_inner(
         "peakEquity": round(peak_val, 2),
         "peakDrawdownPct": round(peak_dd_pct * 100.0, 2),
         "symbol": demo_symbol,
+        "backtested": demo_symbol in BACKTESTED_SYMBOLS,
         "lotSize": calc_lot if calc_lot > 0 else 0.0,
         "magic": BOT_MAGIC,
         "positions": formatted_positions,
@@ -1912,13 +2103,14 @@ def create_bridge(
         ),
     )
     terminal_lock = Lock()
+    symbol_state = {"current": demo_symbol}
     bot = _DemoBot(
         mt5,
         terminal_lock=terminal_lock,
         demo_state_path=resolved_demo_state,
         demo_state_lock=demo_state_lock,
         allow_demo_trading=allow_demo_trading,
-        demo_symbol=demo_symbol,
+        demo_symbol=symbol_state["current"],
         now_fn=now_fn,
         news_provider=news_provider,
         news_path=resolved_news_path,
@@ -2057,7 +2249,7 @@ def create_bridge(
                 mt5, account,
                 state_record=record_copy,
                 allow_demo_trading=allow_demo_trading,
-                demo_symbol=demo_symbol,
+                demo_symbol=symbol_state["current"],
                 now=now,
                 bot_snapshot=bot.snapshot(),
                 news_provider=news_provider,
@@ -2066,6 +2258,62 @@ def create_bridge(
 
         with terminal_lock:
             return verify_account(mt5, clean_login, clean_server, read)
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False))
+    def get_market_recommendations(login: str, server: str) -> dict[str, Any]:
+        """Read-only scan of supported symbols ranked by lowest spread % of 1.5x H1 ATR stop."""
+        clean_login = login.strip()
+        clean_server = server.strip()
+        now = now_fn()
+        if news_provider is None:
+            news_refresher.maybe_refresh(now)
+        with terminal_lock:
+            return verify_account(
+                mt5, clean_login, clean_server,
+                lambda account: evaluate_market_recommendations(
+                    mt5, account,
+                    now=now,
+                    active_symbol=symbol_state["current"],
+                    news_provider=news_provider,
+                    news_path=resolved_news_path,
+                ),
+            )
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False))
+    def set_demo_symbol(login: str, server: str, symbol: str) -> dict[str, Any]:
+        """Switch active symbol when bot is stopped and no bot position is open."""
+        clean_login = login.strip()
+        clean_server = server.strip()
+        clean_symbol = symbol.strip()
+        if clean_symbol not in RECOMMENDATION_SYMBOLS:
+            return {"status": "invalid_symbol", "message": f"Symbol {clean_symbol} is not in the allowed list."}
+        if bot.snapshot()["running"]:
+            return {"status": "bot_running", "message": "Stop the bot before switching markets."}
+
+        def apply_switch(account):
+            if account.trade_mode != mt5.ACCOUNT_TRADE_MODE_DEMO:
+                return {"status": "demo_only", "message": "Market switching for trading is only allowed on DEMO accounts."}
+            open_positions = mt5.positions_get() or ()
+            if any(int(getattr(p, "magic", 0)) == BOT_MAGIC for p in open_positions):
+                return {"status": "position_open", "message": "Close the open bot position before switching markets."}
+            info = _get_symbol_for_trading(mt5, clean_symbol)
+            if info is None:
+                return {"status": "symbol_unavailable", "message": f"Symbol {clean_symbol} is not offered by this broker."}
+            symbol_state["current"] = clean_symbol
+            bot._demo_symbol = clean_symbol
+            return {
+                "status": "ok",
+                "symbol": clean_symbol,
+                "backtested": clean_symbol in BACKTESTED_SYMBOLS,
+                "message": (
+                    f"Switched active market to {clean_symbol}. Bot remains stopped."
+                    if clean_symbol in BACKTESTED_SYMBOLS
+                    else f"Switched active market to {clean_symbol} (Not backtested — bot cannot start on it). Manual demo orders remain allowed within risk limits."
+                ),
+            }
+
+        with terminal_lock:
+            return verify_account(mt5, clean_login, clean_server, apply_switch)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False))
     def set_demo_orders_blocked(login: str, server: str, blocked: bool) -> dict[str, Any]:
@@ -2124,6 +2372,9 @@ def create_bridge(
         def verify_and_start(account):
             if account.trade_mode != mt5.ACCOUNT_TRADE_MODE_DEMO:
                 return {"status": "demo_only", "message": "The bot runs only on MT5 DEMO accounts."}
+            current_sym = symbol_state["current"]
+            if current_sym not in BACKTESTED_SYMBOLS:
+                return {"status": "not_backtested", "message": f"{current_sym} is not backtested. The bot cannot start on it until a backtest exists."}
             return bot.start(clean_login, clean_server)
 
         with terminal_lock:
@@ -2162,10 +2413,10 @@ def create_bridge(
                     clean_req=clean_req,
                     resolved_demo_state=resolved_demo_state,
                     demo_state_lock=demo_state_lock,
-                    demo_symbol=demo_symbol,
+                    demo_symbol=symbol_state["current"],
                     now=now,
                     news_provider=news_provider,
-                    news_path=news_path,
+                    news_path=resolved_news_path,
                 ),
             )
 

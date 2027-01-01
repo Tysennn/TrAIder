@@ -1,12 +1,13 @@
 'use client'
 
 import { useCallback, useEffect, useState } from 'react'
-import type { DemoActionResult, DemoTradingState, Mt5Money } from './mt5'
+import type { DemoActionResult, DemoTradingState, MarketRecommendations, Mt5Money } from './mt5'
 
 type Side = 'Buy' | 'Sell'
 type PendingConfirm =
   | { kind: 'order'; side: Side }
   | { kind: 'close'; ticket: number; symbol: string; side: Side; volume: number }
+  | { kind: 'switch'; symbol: string; backtested: boolean }
   | null
 
 const card = 'rounded-xl border border-line bg-panel p-3.5 sm:p-4'
@@ -56,6 +57,8 @@ export default function DemoTradingDesk({
   startDemoBot,
   stopDemoBot,
   resetDrawdownHalt,
+  getMarketRecommendations,
+  setDemoSymbol,
 }: {
   connected: boolean
   pair: string
@@ -67,8 +70,13 @@ export default function DemoTradingDesk({
   startDemoBot: () => Promise<DemoActionResult>
   stopDemoBot: () => Promise<DemoActionResult>
   resetDrawdownHalt: () => Promise<DemoActionResult>
+  getMarketRecommendations: (signal?: AbortSignal) => Promise<MarketRecommendations>
+  setDemoSymbol: (symbol: string) => Promise<DemoActionResult>
 }) {
   const [state, setState] = useState<DemoTradingState | null>(null)
+  const [recs, setRecs] = useState<MarketRecommendations | null>(null)
+  const [recsLoading, setRecsLoading] = useState(false)
+  const [recsError, setRecsError] = useState('')
   const [updating, setUpdating] = useState(false)
   const [staleError, setStaleError] = useState('')
   const [notice, setNotice] = useState('Connect and verify an MT5 Demo account to view live positions and bridge bot controls.')
@@ -99,15 +107,35 @@ export default function DemoTradingDesk({
     return () => window.clearInterval(timer)
   }, [])
 
+  const refreshRecs = useCallback(async (signal?: AbortSignal) => {
+    setRecsLoading(true)
+    try {
+      const next = await getMarketRecommendations(signal)
+      if (!signal?.aborted) {
+        setRecs(next)
+        setRecsError('')
+      }
+    } catch (error) {
+      if (!signal?.aborted) {
+        setRecsError(error instanceof Error ? error.message : 'Unable to scan markets.')
+      }
+    } finally {
+      if (!signal?.aborted) setRecsLoading(false)
+    }
+  }, [getMarketRecommendations])
+
   useEffect(() => {
     if (!connected) {
       setConfirming(null)
       setState(null)
+      setRecs(null)
+      setRecsError('')
       setStaleError('')
       setUpdating(false)
       return
     }
     const controller = new AbortController()
+    void refreshRecs(controller.signal)
     let timer: ReturnType<typeof setTimeout>
     async function poll() {
       await refresh(controller.signal)
@@ -120,7 +148,7 @@ export default function DemoTradingDesk({
       controller.abort()
       clearTimeout(timer)
     }
-  }, [connected, refresh])
+  }, [connected, refresh, refreshRecs])
 
   const isDemo = (state?.mode ?? account?.mode) === 'demo'
   const tradingEnabled = Boolean(connected && isDemo && state?.tradingEnabled)
@@ -181,6 +209,20 @@ export default function DemoTradingDesk({
       await refresh(AbortSignal.timeout(10000))
     } catch (error) {
       setNotice(error instanceof Error ? error.message : 'Failed to stop bot.')
+    } finally {
+      setBusyAction(false)
+    }
+  }
+
+  async function executeSwitchSymbol(symbol: string) {
+    setConfirming(null)
+    setBusyAction(true)
+    try {
+      const res = await setDemoSymbol(symbol)
+      setNotice(res.message || (res.status === 'ok' ? `Switched active market to ${symbol}.` : `Unable to switch market (${res.status}).`))
+      await Promise.all([refresh(AbortSignal.timeout(10000)), refreshRecs(AbortSignal.timeout(15000))])
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : 'Market switch failed.')
     } finally {
       setBusyAction(false)
     }
@@ -304,7 +346,7 @@ export default function DemoTradingDesk({
         <span>Status: <strong className={botRunning ? 'text-mint' : 'text-ink'}>{botRunning ? 'Running' : 'Stopped'}</strong></span>
         <span>Last candle: <strong className="font-mono text-ink">{lastCandleText}</strong></span>
         <span>Next candle in: <strong className="font-mono text-ink">{nextCountdown}</strong></span>
-        <span>Symbol: <strong className="text-ink">{state?.symbol ?? 'EURUSDm'}</strong></span>
+        <span>Symbol: <strong className="text-ink">{state?.symbol ?? 'EURUSDm'}</strong>{connected && state && !state.backtested && <span className="ml-1.5 rounded bg-[#32281f] px-1.5 py-0.5 text-[10px] font-bold text-amber">Not backtested</span>}</span>
         <span>Calculated lot: <strong className="font-mono text-ink">{calcLot > 0 ? calcLot.toFixed(2) : 'Skipped'}</strong></span>
         <span>Money at risk: <strong className="font-mono text-ink">{moneyAtRisk > 0 ? `${moneyAtRisk.toFixed(2)} ${currency}` : '—'}</strong></span>
         <span>Bot open: <strong className="text-ink">{botOpenCount}/{maxOpen}</strong></span>
@@ -316,7 +358,7 @@ export default function DemoTradingDesk({
       <fieldset disabled={!connected || busyAction}>
         <legend className="mb-2 text-sm font-semibold text-muted">Bridge bot · H4 EMA 50/200 + H1 20-bar Breakout</legend>
         <div className="flex flex-wrap gap-2">
-          <button type="button" className={positive} disabled={botRunning || !tradingEnabled || haltedByDrawdown} onClick={() => void handleStartBot()}>Start bot</button>
+          <button type="button" className={positive} disabled={botRunning || !tradingEnabled || haltedByDrawdown || (state !== null && !state.backtested)} onClick={() => void handleStartBot()}>Start bot</button>
           <button type="button" className={control} disabled={!botRunning} onClick={() => void handleStopBot()}>Stop bot</button>
           <button type="button" className={danger} disabled={!connected || !isDemo || blocked} onClick={() => void toggleBlocked(true)}>Block all new orders</button>
           <button type="button" className={control} disabled={!connected || !isDemo || !blocked} onClick={() => void toggleBlocked(false)}>Allow orders again</button>
@@ -336,11 +378,22 @@ export default function DemoTradingDesk({
         <p className="text-sm font-semibold text-ink">
           {confirming.kind === 'order'
             ? `Place a real MT5 DEMO ${confirming.side} order on ${state?.symbol ?? 'EURUSDm'} (${calcLot.toFixed(2)} lot, est. risk ${moneyAtRisk.toFixed(2)} ${currency}) with ATR stop-loss and 2R take-profit?`
-            : `Close MT5 DEMO position #${confirming.ticket} (${confirming.symbol} ${confirming.side} ${confirming.volume.toFixed(2)} lot)?`}
+            : confirming.kind === 'switch'
+              ? `Switch the active market to ${confirming.symbol}?${confirming.backtested ? ' The bot stays stopped.' : ' This symbol is Not backtested, so the bot cannot start on it (manual demo orders stay allowed within limits).'}`
+              : `Close MT5 DEMO position #${confirming.ticket} (${confirming.symbol} ${confirming.side} ${confirming.volume.toFixed(2)} lot)?`}
         </p>
         <div className="mt-3 flex flex-wrap gap-2">
-          <button type="button" className={confirming.kind === 'order' && confirming.side === 'Buy' ? positive : danger} disabled={busyAction} onClick={() => confirming.kind === 'order' ? void executeOrder(confirming.side) : void executeClose(confirming.ticket)}>
-            {busyAction ? 'Sending…' : confirming.kind === 'order' ? `Confirm ${confirming.side}` : 'Confirm Close'}
+          <button
+            type="button"
+            className={confirming.kind === 'order' && confirming.side === 'Buy' ? positive : confirming.kind === 'switch' ? control : danger}
+            disabled={busyAction}
+            onClick={() => confirming.kind === 'order'
+              ? void executeOrder(confirming.side)
+              : confirming.kind === 'switch'
+                ? void executeSwitchSymbol(confirming.symbol)
+                : void executeClose(confirming.ticket)}
+          >
+            {busyAction ? 'Sending…' : confirming.kind === 'order' ? `Confirm ${confirming.side}` : confirming.kind === 'switch' ? `Use ${confirming.symbol}` : 'Confirm Close'}
           </button>
           <button type="button" className={control} disabled={busyAction} onClick={() => setConfirming(null)}>Cancel</button>
         </div>
@@ -348,6 +401,54 @@ export default function DemoTradingDesk({
 
       <p role="status" className="border-t border-line pt-2.5 text-sm text-muted">{connected ? notice : 'Connect and verify your MT5 Demo account in MCP Connector to enable live demo controls.'}</p>
     </div>
+
+    <section className={card} aria-labelledby="demo-recs-title">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h3 id="demo-recs-title" className="text-sm font-semibold">Market recommendation</h3>
+          <p className="text-xs text-muted">Read-only scan ranked by lowest spread % of 1.5 × H1 ATR stop (max 10%, within 1% equity risk, no news block).</p>
+        </div>
+        <div className="flex items-center gap-2">
+          {connected && recs && <span className={`rounded-md border px-2 py-0.5 text-xs font-bold ${recs.recommended.length ? 'border-mint/25 bg-[#1a2d29] text-mint' : 'border-amber/30 bg-[#32281f] text-amber'}`}>{recs.summary}</span>}
+          <button type="button" className={`${control} min-h-9 px-3 text-xs`} disabled={!connected || recsLoading} onClick={() => void refreshRecs()}>{recsLoading ? 'Scanning…' : 'Refresh scan'}</button>
+        </div>
+      </div>
+      {recsError && <p role="alert" className="mb-2 rounded-lg border border-amber/30 bg-[#32281f] px-3 py-2 text-xs text-amber">{recsError}</p>}
+      <div className="overflow-x-auto focus-visible:outline-2 focus-visible:outline-violet" tabIndex={0} role="region" aria-label="Market recommendation table">
+        <table className="w-full min-w-[44rem] text-left text-sm tabular-nums">
+          <thead className="border-b border-line text-muted">
+            <tr>{['Symbol', 'Status', 'Spread / stop', 'Min lot risk', 'News', 'Action'].map((heading) => <th key={heading} scope="col" className="py-2 pr-3 font-medium last:pr-0 last:text-right">{heading}</th>)}</tr>
+          </thead>
+          <tbody>
+            {(!connected || !recs?.markets.length) && <tr><td colSpan={6} className="py-3 text-muted">{connected ? (recsLoading ? 'Scanning offered MT5 markets…' : 'No supported markets found from broker.') : 'Connect MT5 to scan markets.'}</td></tr>}
+            {connected && recs?.markets.map((m) => {
+              const canSwitch = isDemo && !botRunning && botOpenCount === 0 && !m.active && !busyAction
+              return <tr key={m.symbol} className="border-b border-line last:border-0">
+                <td className="py-2 pr-3 font-semibold whitespace-nowrap">
+                  {m.symbol}
+                  {m.active && <span className="ml-1.5 rounded bg-[#1a2d29] px-1.5 py-0.5 text-[10px] font-bold text-mint">ACTIVE</span>}
+                  {!m.backtested && <span className="ml-1.5 rounded bg-[#32281f] px-1.5 py-0.5 text-[10px] font-bold text-amber">Not backtested</span>}
+                </td>
+                <td className="py-2 pr-3 text-xs">
+                  {m.qualifies
+                    ? <span className="font-semibold text-mint">Qualified</span>
+                    : <span className="text-muted">{m.reasons.join(' ')}</span>}
+                </td>
+                <td className="py-2 pr-3 font-mono text-xs">{m.spreadPctOfStop !== null ? `${m.spreadPctOfStop.toFixed(2)}% (${m.spreadPoints} pts)` : '—'}</td>
+                <td className={`py-2 pr-3 font-mono text-xs ${m.withinRisk ? 'text-ink' : 'text-rose'}`}>{m.minLotRisk !== null ? `${m.minLotRisk.toFixed(2)} / ${m.maxRisk.toFixed(2)} ${currency}` : '—'}</td>
+                <td className={`py-2 pr-3 text-xs ${m.newsAllowed ? 'text-mint' : 'text-amber'}`}>{m.newsAllowed ? 'Clear' : 'Blocked'}</td>
+                <td className="py-2 text-right whitespace-nowrap">
+                  {m.active
+                    ? <span className="text-xs text-muted">In use</span>
+                    : <button type="button" className={`${control} min-h-9 px-2.5 text-xs`} disabled={!canSwitch} title={botRunning ? 'Stop the bot before switching' : botOpenCount > 0 ? 'Close open bot position before switching' : undefined} onClick={() => setConfirming({ kind: 'switch', symbol: m.symbol, backtested: m.backtested })}>Use this market</button>}
+                </td>
+              </tr>
+            })}
+          </tbody>
+        </table>
+      </div>
+      {connected && recs && recs.skippedUnoffered.length > 0 && <p className="mt-2 text-xs text-muted">Skipped (not offered by broker): {recs.skippedUnoffered.join(', ')}</p>}
+    </section>
 
     <section className={card} aria-labelledby="demo-positions-title">
       <h3 id="demo-positions-title" className="mb-2 text-sm font-semibold">Open positions <span className="ml-1 text-muted">({connected ? (state?.positions.length ?? 0) : 0})</span></h3>

@@ -61,7 +61,7 @@ export type DemoRiskPreview = {
   newsStatus: string
 }
 export type DemoTradingState = {
-  tradingEnabled: boolean; blocked: boolean; symbol: string; lotSize: number; magic: number
+  tradingEnabled: boolean; blocked: boolean; symbol: string; backtested: boolean; lotSize: number; magic: number
   haltedByDrawdown: boolean; peakEquity: number; peakDrawdownPct: number
   positions: DemoPosition[]; botOpenPositions: number; tradesToday: number
   dailyStartEquity: number; dailyLossPct: number
@@ -79,7 +79,38 @@ export type DemoTradingState = {
   balance?: Mt5Money
   mode: 'demo' | 'real'
 }
-export type DemoActionResult = { status: string; message?: string; retcode?: number; order?: number; deal?: number; ticket?: number; blocked?: boolean; running?: boolean; haltedByDrawdown?: boolean }
+export type MarketRecommendationItem = {
+  symbol: string
+  active: boolean
+  backtested: boolean
+  qualifies: boolean
+  open: boolean
+  quoteFresh: boolean
+  h1Fresh: boolean
+  h4Fresh: boolean
+  spreadPoints: number | null
+  spreadPctOfStop: number | null
+  minLot: number
+  minLotRisk: number | null
+  maxRisk: number
+  withinRisk: boolean
+  newsAllowed: boolean
+  newsStatus: string
+  currencies: string[]
+  reasons: string[]
+}
+export type MarketRecommendations = {
+  activeSymbol: string
+  recommended: MarketRecommendationItem[]
+  rejected: MarketRecommendationItem[]
+  markets: MarketRecommendationItem[]
+  skippedUnoffered: string[]
+  summary: string
+  equity: number
+  maxRiskMoney: number
+  checkedAt: number
+}
+export type DemoActionResult = { status: string; message?: string; retcode?: number; order?: number; deal?: number; ticket?: number; blocked?: boolean; running?: boolean; haltedByDrawdown?: boolean; symbol?: string; backtested?: boolean }
 export type BridgeUpdateStatus = {
   state: 'unknown' | 'checking' | 'up_to_date' | 'outdated' | 'legacy' | 'updating' | 'error'
   runningVersion?: string
@@ -429,6 +460,7 @@ export function useMt5Connection() {
       peakEquity: typeof raw.peakEquity === 'number' ? raw.peakEquity : 0,
       peakDrawdownPct: typeof raw.peakDrawdownPct === 'number' ? raw.peakDrawdownPct : 0,
       symbol: typeof raw.symbol === 'string' ? raw.symbol : 'EURUSDm',
+      backtested: typeof raw.backtested === 'boolean' ? raw.backtested : (raw.symbol ?? 'EURUSDm') === 'EURUSDm',
       lotSize: typeof raw.lotSize === 'number' ? raw.lotSize : 0,
       magic: typeof raw.magic === 'number' ? raw.magic : 0,
       positions: raw.positions,
@@ -495,6 +527,28 @@ export function useMt5Connection() {
     const { login, server, token, protocol } = active
     const result = await callTool('reset_demo_drawdown_halt', { login, server }, token, AbortSignal.any([active.signal, AbortSignal.timeout(12000)]), protocol)
     return (result && typeof result === 'object' ? result : { status: 'unknown', message: 'Unexpected reset response.' }) as DemoActionResult
+  }, [])
+
+  const getMarketRecommendations = useCallback(async (signal?: AbortSignal): Promise<MarketRecommendations> => {
+    const active = session.current
+    if (!active) throw new Error('Connect your MT5 account first.')
+    const { login, server, token, protocol } = active
+    const combined = signal
+      ? AbortSignal.any([signal, active.signal, AbortSignal.timeout(18000)])
+      : AbortSignal.any([active.signal, AbortSignal.timeout(18000)])
+    const result = await callTool('get_market_recommendations', { login, server }, token, combined, protocol)
+    if (!result || typeof result !== 'object' || !Array.isArray((result as Partial<MarketRecommendations>).markets)) {
+      throw new Error('Restart the latest MT5 bridge to load market recommendations.')
+    }
+    return result as MarketRecommendations
+  }, [])
+
+  const setDemoSymbol = useCallback(async (symbol: string): Promise<DemoActionResult> => {
+    const active = session.current
+    if (!active) throw new Error('Connect your MT5 account first.')
+    const { login, server, token, protocol } = active
+    const result = await callTool('set_demo_symbol', { login, server, symbol }, token, AbortSignal.any([active.signal, AbortSignal.timeout(12000)]), protocol)
+    return (result && typeof result === 'object' ? result : { status: 'unknown', message: 'Unexpected switch response.' }) as DemoActionResult
   }, [])
 
   const checkBridgeUpdate = useCallback(async () => {
@@ -574,6 +628,8 @@ export function useMt5Connection() {
     startDemoBot,
     stopDemoBot,
     resetDrawdownHalt,
+    getMarketRecommendations,
+    setDemoSymbol,
     checkBridgeUpdate,
     updateBridge,
     disconnect: () => { stop(); setConnection({ state: 'idle' }) },
@@ -641,7 +697,7 @@ export function Mt5ConnectedCard({ account, openSetup }: { account: Verified; op
   </section>
 }
 
-export function Mt5Setup({ connection, paired, savedAccount, bridgeStatus, connect, disconnect, forgetBrowser, checkBridgeUpdate, updateBridge }: Omit<ReturnType<typeof useMt5Connection>, 'readOverview' | 'readDemoState' | 'placeDemoOrder' | 'closeDemoPosition' | 'setDemoOrdersBlocked' | 'startDemoBot' | 'stopDemoBot' | 'resetDrawdownHalt'>) {
+export function Mt5Setup({ connection, paired, savedAccount, bridgeStatus, connect, disconnect, forgetBrowser, checkBridgeUpdate, updateBridge }: Omit<ReturnType<typeof useMt5Connection>, 'readOverview' | 'readDemoState' | 'placeDemoOrder' | 'closeDemoPosition' | 'setDemoOrdersBlocked' | 'startDemoBot' | 'stopDemoBot' | 'resetDrawdownHalt' | 'getMarketRecommendations' | 'setDemoSymbol'>) {
   const [origin, setOrigin] = useState('')
   const [login, setLogin] = useState('')
   const [server, setServer] = useState('')

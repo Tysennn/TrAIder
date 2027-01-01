@@ -489,7 +489,7 @@ export default function HomePage({ displayName }: { displayName?: string }) {
             <GenericConnector/>
           </details>
         </>}
-        <div hidden={view !== 'Trade'}><DemoTradingDesk connected={connected} pair={pair} account={account} readDemoState={mt5.readDemoState} placeDemoOrder={mt5.placeDemoOrder} closeDemoPosition={mt5.closeDemoPosition} setDemoOrdersBlocked={mt5.setDemoOrdersBlocked} startDemoBot={mt5.startDemoBot} stopDemoBot={mt5.stopDemoBot} resetDrawdownHalt={mt5.resetDrawdownHalt}/></div>
+        <div hidden={view !== 'Trade'}><DemoTradingDesk connected={connected} pair={pair} account={account} readDemoState={mt5.readDemoState} placeDemoOrder={mt5.placeDemoOrder} closeDemoPosition={mt5.closeDemoPosition} setDemoOrdersBlocked={mt5.setDemoOrdersBlocked} startDemoBot={mt5.startDemoBot} stopDemoBot={mt5.stopDemoBot} resetDrawdownHalt={mt5.resetDrawdownHalt} getMarketRecommendations={mt5.getMarketRecommendations} setDemoSymbol={mt5.setDemoSymbol}/></div>
         </div>
         <footer className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-(--workspace-line) pt-3 text-sm text-(--workspace-muted)"><span className="inline-flex items-center gap-2"><Icon name="shield" size={16}/> Real accounts are read-only · Demo orders require --allow-demo-trading</span><span className="inline-flex items-center gap-2"><Icon name="clock" size={15}/> {now ? utcTime(now) : '—'} UTC</span></footer>
         </main>
