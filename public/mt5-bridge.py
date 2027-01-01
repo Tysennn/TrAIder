@@ -25,7 +25,7 @@ HOST = "127.0.0.1"
 PORT = 8765
 MCP_PATH = "/mcp"
 PAIR_PATH = "/pair"
-BRIDGE_VERSION = "2.3.0"
+BRIDGE_VERSION = "2.4.0"
 MAX_UPDATE_BODY_BYTES = 512 * 1024
 MAX_PAIR_BODY_BYTES = 256
 PAIR_TIMEOUT_SECONDS = 60.0
@@ -1166,6 +1166,47 @@ def _check_news_window(
     return True, f"{currency_label} news window clear."
 
 
+def _check_spread_allowed(
+    symbol: str,
+    spread_price: float,
+    point: float,
+    sl_dist: float,
+) -> tuple[bool, float, float | None, str | None]:
+    """Validate spread using one shared rule across recommendations, manual orders, and the bot.
+
+    - DEFAULT_DEMO_SYMBOL (EURUSDm): spread must be <= MAX_SPREAD_POINTS (20 points).
+    - All other symbols: spread must be <= MAX_SPREAD_PCT_OF_STOP (10% of stop distance).
+    """
+    spread_points = (spread_price / point) if point > 0 else 0.0
+    spread_pct_of_stop = ((spread_price / sl_dist) * 100.0) if sl_dist > 0 else None
+
+    if symbol == DEFAULT_DEMO_SYMBOL:
+        if spread_points > MAX_SPREAD_POINTS:
+            return (
+                False,
+                spread_points,
+                spread_pct_of_stop,
+                f"Spread ({spread_points:.1f} pts) exceeds limit ({MAX_SPREAD_POINTS} pts).",
+            )
+        return True, spread_points, spread_pct_of_stop, None
+
+    if spread_pct_of_stop is None:
+        return (
+            False,
+            spread_points,
+            None,
+            "Cannot compute stop distance (ATR unavailable).",
+        )
+    if spread_pct_of_stop > MAX_SPREAD_PCT_OF_STOP:
+        return (
+            False,
+            spread_points,
+            spread_pct_of_stop,
+            f"Spread is {spread_pct_of_stop:.1f}% of stop (max {MAX_SPREAD_PCT_OF_STOP:.0f}%).",
+        )
+    return True, spread_points, spread_pct_of_stop, None
+
+
 def evaluate_market_recommendations(
     mt5,
     account,
@@ -1241,13 +1282,14 @@ def evaluate_market_recommendations(
         spread_points = (spread_price / point) if (quote_ok and point > 0) else 0.0
 
         sl_dist = max(atr * ATR_SL_MULTIPLIER, min_stop_dist) if (atr is not None and atr > 0) else 0.0
+        spread_ok = False
         spread_pct_of_stop: float | None = None
-        if sl_dist > 0 and quote_ok:
-            spread_pct_of_stop = (spread_price / sl_dist) * 100.0
-            if spread_pct_of_stop > MAX_SPREAD_PCT_OF_STOP:
-                reasons.append(f"Spread is {spread_pct_of_stop:.1f}% of stop (max {MAX_SPREAD_PCT_OF_STOP:.0f}%).")
-        elif quote_ok:
-            reasons.append("Cannot compute stop distance (ATR unavailable).")
+        if quote_ok:
+            spread_ok, spread_points, spread_pct_of_stop, spread_reason = _check_spread_allowed(
+                sym, spread_price, point, sl_dist,
+            )
+            if not spread_ok and spread_reason:
+                reasons.append(spread_reason)
 
         volume_min = _safe_float(getattr(info, "volume_min", 0.01), 0.01)
         tick_value = _safe_float(getattr(info, "trade_tick_value", 0.0))
@@ -1277,8 +1319,7 @@ def evaluate_market_recommendations(
             and quote_ok
             and h1_fresh
             and h4_fresh
-            and spread_pct_of_stop is not None
-            and spread_pct_of_stop <= MAX_SPREAD_PCT_OF_STOP
+            and spread_ok
             and within_risk
             and news_ok
         )
@@ -1479,10 +1520,7 @@ def _execute_demo_order(
         digits = int(getattr(info, "digits", 5))
         if point <= 0:
             return {"status": "invalid_symbol", "message": f"Invalid point size for {demo_symbol}."}
-        spread_points = (tick.ask - tick.bid) / point
-        if spread_points > MAX_SPREAD_POINTS:
-            return {"status": "spread_too_wide", "message": f"Spread ({spread_points:.1f} pts) exceeds limit ({MAX_SPREAD_POINTS} pts)."}
-
+        spread_price = float(tick.ask - tick.bid)
         rates = mt5.copy_rates_from_pos(demo_symbol, getattr(mt5, "TIMEFRAME_H1", 16385), 1, ATR_PERIOD + 2)
         atr = _compute_atr(rates, ATR_PERIOD)
         if atr is None:
@@ -1492,6 +1530,12 @@ def _execute_demo_order(
         min_stop_dist = stops_level * point
         sl_dist = max(atr * ATR_SL_MULTIPLIER, min_stop_dist)
         tp_dist = max(sl_dist * SL_TP_RR, min_stop_dist)
+
+        spread_ok, spread_points, _spread_pct, spread_reason = _check_spread_allowed(
+            demo_symbol, spread_price, point, sl_dist,
+        )
+        if not spread_ok:
+            return {"status": "spread_too_wide", "message": spread_reason or "Spread exceeds limit."}
 
         volume_min = _safe_float(getattr(info, "volume_min", 0.01), 0.01)
         volume_max = _safe_float(getattr(info, "volume_max", MAX_LOT_SIZE), MAX_LOT_SIZE)

@@ -1414,5 +1414,150 @@ class MarketCatalogTests(unittest.TestCase):
         self.assertEqual(len(recs["markets"]) + len(recs["skippedUnoffered"]), 20)
 
 
+class SharedSpreadRuleTests(unittest.TestCase):
+    LOGIN = "12345678"
+    SERVER = "Exness-MT5Trial"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = Path(self.tmp.name) / "paired.json"
+        self.demo_state = Path(self.tmp.name) / "demo.json"
+        self.now = 1767268800.0  # 2026-01-01 12:00 UTC
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_bridge_version_bumped_to_2_4_0(self):
+        self.assertEqual(bridge["BRIDGE_VERSION"], "2.4.0")
+
+    def test_check_spread_allowed_helper_rules(self):
+        fn = bridge["_check_spread_allowed"]
+        # EURUSDm keeps the fixed 20-point cap even when spread is well under 10% of stop.
+        ok, pts, pct, err = fn("EURUSDm", 0.00020, 0.00001, 0.00500)
+        self.assertTrue(ok)
+        self.assertAlmostEqual(pts, 20.0)
+        self.assertAlmostEqual(pct, 4.0)
+        self.assertIsNone(err)
+
+        ok, pts, pct, err = fn("EURUSDm", 0.00025, 0.00001, 0.00500)
+        self.assertFalse(ok)
+        self.assertAlmostEqual(pts, 25.0)
+        self.assertAlmostEqual(pct, 5.0)
+        self.assertIn("20", err)
+
+        # Other symbols allow > 20 points as long as spread <= 10% of stop distance.
+        ok, pts, pct, err = fn("GBPUSDm", 0.00030, 0.00001, 0.00400)
+        self.assertTrue(ok)
+        self.assertAlmostEqual(pts, 30.0)
+        self.assertAlmostEqual(pct, 7.5)
+        self.assertIsNone(err)
+
+        # Other symbols refuse > 10% of stop distance.
+        ok, pts, pct, err = fn("GBPUSDm", 0.00045, 0.00001, 0.00400)
+        self.assertFalse(ok)
+        self.assertAlmostEqual(pct, 11.25)
+        self.assertIn("10%", err)
+
+        # Other symbols refuse when stop distance is unavailable.
+        ok, _pts, pct, err = fn("XAUUSDm", 0.30, 0.01, 0.0)
+        self.assertFalse(ok)
+        self.assertIsNone(pct)
+        self.assertIn("ATR", err)
+
+    def _make_symbol_mt5(self, symbol: str, spread_price: float, atr_range: float = 0.0020):
+        mt5 = FakeMt5(bid=1.20000, ask=1.20000 + spread_price, equity=10000.0)
+        # H1 ATR(14) ~= atr_range -> 1.5x ATR stop ~= 0.00300; provide enough bars for H4 checks too.
+        h1_rates = [
+            {"time": int(self.now) - 3600 * (25 - i), "open": 1.2000, "high": 1.2000 + atr_range / 2,
+             "low": 1.2000 - atr_range / 2, "close": 1.2000, "tick_volume": 100}
+            for i in range(25)
+        ]
+        h4_rates = [
+            {"time": int(self.now) - 14400 * (210 - i), "open": 1.2000, "high": 1.2010,
+             "low": 1.1990, "close": 1.2000, "tick_volume": 100}
+            for i in range(210)
+        ]
+        orig_symbol_info = mt5.symbol_info
+
+        def symbol_info(name):
+            if name == symbol:
+                return Row(
+                    name=name,
+                    visible=True,
+                    digits=5,
+                    point=0.00001,
+                    trade_mode=4,
+                    trade_stops_level=0,
+                    trade_freeze_level=0,
+                    trade_tick_value=1.0,
+                    trade_tick_size=0.00001,
+                    volume_min=0.01,
+                    volume_max=100.0,
+                    volume_step=0.01,
+                    filling_mode=2,
+                )
+            return orig_symbol_info(name)
+
+        mt5.symbol_info = symbol_info
+        mt5.copy_rates_from_pos = lambda _sym, tf=None, *_args: h4_rates if tf == getattr(mt5, "TIMEFRAME_H4", 16388) else h1_rates
+        return mt5
+
+    def _make_app(self, mt5):
+        return bridge["create_bridge"](
+            mt5,
+            ORIGIN,
+            allow_demo_trading=True,
+            store_path=self.store,
+            demo_state_path=self.demo_state,
+            news_provider=lambda now: {"updatedAt": now, "events": []},
+            now_fn=lambda: self.now,
+        )
+
+    def test_place_demo_order_uses_shared_spread_rule(self):
+        # 1) GBPUSDm with 25 pts (0.00025) and 1.5*ATR=0.0030 -> 8.33% <= 10%: allowed!
+        mt5_gbp_ok = self._make_symbol_mt5("GBPUSDm", spread_price=0.00025, atr_range=0.0020)
+        app_gbp_ok = self._make_app(mt5_gbp_ok)
+        switched = call_mcp_tool(app_gbp_ok, "set_demo_symbol", {"login": self.LOGIN, "server": self.SERVER, "symbol": "GBPUSDm"})
+        self.assertEqual(switched["status"], "ok")
+        res_ok = call_mcp_tool(app_gbp_ok, "place_demo_order", {"login": self.LOGIN, "server": self.SERVER, "side": "Buy", "request_id": "gbp-ok"})
+        self.assertEqual(res_ok["status"], "ok")
+        self.assertEqual(len(mt5_gbp_ok.send_calls), 1)
+
+        # 2) GBPUSDm with 45 pts (0.00045) and 1.5*ATR=0.0030 -> 15% > 10%: refused!
+        self.demo_state.unlink(missing_ok=True)
+        mt5_gbp_wide = self._make_symbol_mt5("GBPUSDm", spread_price=0.00045, atr_range=0.0020)
+        app_gbp_wide = self._make_app(mt5_gbp_wide)
+        call_mcp_tool(app_gbp_wide, "set_demo_symbol", {"login": self.LOGIN, "server": self.SERVER, "symbol": "GBPUSDm"})
+        res_wide = call_mcp_tool(app_gbp_wide, "place_demo_order", {"login": self.LOGIN, "server": self.SERVER, "side": "Buy", "request_id": "gbp-wide"})
+        self.assertEqual(res_wide["status"], "spread_too_wide")
+        self.assertIn("10%", res_wide["message"])
+        self.assertEqual(mt5_gbp_wide.send_calls, [])
+
+        # 3) EURUSDm with the exact same 25 pts (0.00025) and 1.5*ATR=0.0030 -> still refused by 20-pt cap!
+        self.demo_state.unlink(missing_ok=True)
+        mt5_eur_wide = self._make_symbol_mt5("EURUSDm", spread_price=0.00025, atr_range=0.0020)
+        app_eur_wide = self._make_app(mt5_eur_wide)
+        res_eur = call_mcp_tool(app_eur_wide, "place_demo_order", {"login": self.LOGIN, "server": self.SERVER, "side": "Buy", "request_id": "eur-wide"})
+        self.assertEqual(res_eur["status"], "spread_too_wide")
+        self.assertIn("20", res_eur["message"])
+        self.assertEqual(mt5_eur_wide.send_calls, [])
+
+    def test_recommendations_apply_20_point_cap_to_eurusdm_only(self):
+        mt5 = self._make_symbol_mt5("GBPUSDm", spread_price=0.00025, atr_range=0.0020)
+        # Fresh quote timestamp for recommendation scan
+        mt5.symbol_info_tick = lambda _name: Row(bid=1.20000, ask=1.20025, time=int(self.now) - 5)
+        app = self._make_app(mt5)
+        res = call_mcp_tool(app, "get_market_recommendations", {
+            "login": self.LOGIN,
+            "server": self.SERVER,
+            "symbols": ["EURUSDm", "GBPUSDm"],
+        })
+        by_sym = {m["symbol"]: m for m in res["markets"]}
+        # Same 25-pt spread and 0.0030 stop: EURUSDm rejected (20-pt cap), GBPUSDm qualifies (8.33% <= 10%).
+        self.assertFalse(by_sym["EURUSDm"]["qualifies"])
+        self.assertIn("20 pts", " ".join(by_sym["EURUSDm"]["reasons"]))
+        self.assertTrue(by_sym["GBPUSDm"]["qualifies"])
+
+
 if __name__ == "__main__":
     unittest.main()
