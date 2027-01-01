@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { signOut } from './auth-actions'
 import DemoTradingDesk, { MarketRecommendationPanel, Mt5DealsSection, useDemoDeskData } from './demo-trading-desk'
 import KnowledgeBase from './knowledge-base'
@@ -8,7 +8,7 @@ import { MarketSearchBar, MyMarketsSection } from './markets-browser'
 import { MarketSwitchConfirmDialog, type MarketSwitchGuards, type SwitchMarketRequest } from './use-market'
 import StrategyChat from './strategy-chat'
 import { useWorkspaceTheme, type Theme } from './workspace-theme'
-import { Mt5Setup, useMt5Connection, useMt5Overview, type Mt5CatalogItem, type Mt5Market, type Mt5Performance, type MyMarket } from './mt5'
+import { Mt5Setup, useMt5Connection, useMt5Overview, type BacktestJob, type BacktestResult, type Mt5CatalogItem, type Mt5Market, type Mt5Performance, type MyMarket } from './mt5'
 import { actions, demoSignals, isDecision, isPair, markets, pairs, periods, type Decision, type Pair, type Period, type Signal } from '@/lib/forex'
 import type { ScopePair } from '@/lib/knowledge'
 
@@ -465,6 +465,100 @@ export default function HomePage({ displayName }: { displayName?: string }) {
   const [switchRequest, setSwitchRequest] = useState<SwitchMarketRequest | null>(null)
   const [switchBusy, setSwitchBusy] = useState(false)
   const [switchNotice, setSwitchNotice] = useState('')
+  const [backtestJob, setBacktestJob] = useState<BacktestJob>({ status: 'idle', progress: 0, stage: '', symbol: null })
+  const [backtestResults, setBacktestResults] = useState<Record<string, BacktestResult>>({})
+  const [backtestQueue, setBacktestQueue] = useState<string[]>([])
+  const [backtestNotice, setBacktestNotice] = useState('')
+
+  const refreshBacktestStatus = useCallback(async (signal?: AbortSignal) => {
+    if (!connected) return null
+    try {
+      const data = await mt5.getBacktestStatus(signal)
+      setBacktestJob(data.job)
+      setBacktestResults(data.results)
+      return data
+    } catch (err) {
+      if (err instanceof Error && err.message === 'UPDATE_BRIDGE_REQUIRED') {
+        setBacktestNotice('Update your bridge to v2.5.0 to run market backtests.')
+      }
+      return null
+    }
+  }, [connected, mt5.getBacktestStatus])
+
+  useEffect(() => {
+    if (!connected) {
+      setBacktestJob({ status: 'idle', progress: 0, stage: '', symbol: null })
+      setBacktestResults({})
+      setBacktestQueue([])
+      return
+    }
+    const controller = new AbortController()
+    void refreshBacktestStatus(controller.signal)
+    return () => controller.abort()
+  }, [connected, refreshBacktestStatus])
+
+  useEffect(() => {
+    if (!connected || backtestJob.status !== 'running') return
+    const controller = new AbortController()
+    const timer = window.setInterval(() => {
+      void refreshBacktestStatus(controller.signal).then((data) => {
+        if (data && data.job.status === 'completed') {
+          void desk.refresh(AbortSignal.timeout(10000))
+          void desk.refreshRecs(AbortSignal.timeout(15000))
+        }
+      })
+    }, 1000)
+    return () => {
+      window.clearInterval(timer)
+      controller.abort()
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [connected, backtestJob.status, refreshBacktestStatus])
+
+  async function runSingleBacktest(symbol: string) {
+    if (!connected) return
+    setBacktestNotice('')
+    try {
+      const res = await mt5.startMarketBacktest(symbol)
+      if (res.status === 'started') {
+        setBacktestJob({ jobId: res.jobId, symbol, status: 'running', progress: 2, stage: 'Starting…' })
+        return
+      }
+      setBacktestNotice(res.message || `Could not start backtest (${res.status}).`)
+    } catch (error) {
+      setBacktestNotice(error instanceof Error ? error.message : 'Failed to start backtest.')
+    }
+  }
+
+  function runBacktestAll() {
+    const queue = myMarkets.map((m) => m.symbol).filter((s) => !unavailableSymbols.has(s)).slice(0, 20)
+    if (queue.length === 0) return
+    const [first, ...rest] = queue
+    setBacktestQueue(rest)
+    void runSingleBacktest(first)
+  }
+
+  useEffect(() => {
+    if (!connected || backtestJob.status === 'running' || backtestQueue.length === 0) return
+    if (backtestJob.status === 'canceled') {
+      setBacktestQueue([])
+      return
+    }
+    const [next, ...rest] = backtestQueue
+    setBacktestQueue(rest)
+    void runSingleBacktest(next)
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [connected, backtestJob.status, backtestQueue.length])
+
+  async function handleCancelBacktest() {
+    setBacktestQueue([])
+    try {
+      await mt5.cancelBacktest()
+      await refreshBacktestStatus()
+    } catch (error) {
+      setBacktestNotice(error instanceof Error ? error.message : 'Failed to cancel backtest.')
+    }
+  }
   const switchGuards: MarketSwitchGuards = {
     connected,
     isDemo: (desk.state?.mode ?? account?.mode) === 'demo',
@@ -670,10 +764,13 @@ export default function HomePage({ displayName }: { displayName?: string }) {
             myMarkets={myMarkets}
             activeBotSymbol={activeBotSymbol}
             recommendations={desk.recs?.markets}
+            backtestResults={backtestResults}
+            backtestBusy={backtestJob.status === 'running'}
             switchGuards={switchGuards}
             listMt5Markets={mt5.listMt5Markets}
             onAddMarket={addMarket}
             onRequestSwitch={setSwitchRequest}
+            onRunBacktest={(sym) => { setBacktestQueue([]); void runSingleBacktest(sym) }}
           />
           <MarketRecommendationPanel
             connected={connected}
@@ -684,16 +781,24 @@ export default function HomePage({ displayName }: { displayName?: string }) {
             onRequestSwitch={setSwitchRequest}
           />
           <MyMarketsSection
+            connected={connected}
             myMarkets={myMarkets}
             selectedSymbol={pair}
             activeBotSymbol={activeBotSymbol}
             openPositionSymbols={openPositionSymbols}
             unavailableSymbols={unavailableSymbols}
             recommendations={desk.recs?.markets}
+            backtestJob={backtestJob}
+            backtestResults={backtestResults}
+            backtestQueueRemaining={backtestQueue.length}
+            backtestNotice={backtestNotice}
             switchGuards={switchGuards}
             onRemoveMarket={removeMarket}
             onOpenOnTrade={(sym) => { choosePair(sym); changeView('Trade') }}
             onRequestSwitch={setSwitchRequest}
+            onRunBacktest={(sym) => { setBacktestQueue([]); void runSingleBacktest(sym) }}
+            onRunBacktestAll={runBacktestAll}
+            onCancelBacktest={() => void handleCancelBacktest()}
           />
           <MarketSwitchConfirmDialog
             request={switchRequest}

@@ -1,27 +1,63 @@
 'use client'
 
 import { useEffect, useRef, useState } from 'react'
-import type { MarketRecommendationItem, Mt5CatalogItem, Mt5CatalogPage, MyMarket } from './mt5'
+import type { BacktestJob, BacktestResult, BacktestSegmentSummary, MarketRecommendationItem, Mt5CatalogItem, Mt5CatalogPage, MyMarket } from './mt5'
 import { UseMarketButton, type MarketSwitchGuards, type SwitchMarketRequest } from './use-market'
 
 const card = 'rounded-xl border border-line bg-panel p-4 sm:p-5'
 const btn = 'inline-flex min-h-9 items-center justify-center rounded-lg border border-line bg-[#3c3a37] px-2.5 text-xs font-semibold text-ink hover:border-violet/60 hover:bg-[#494642] disabled:cursor-not-allowed disabled:opacity-50'
 
-function buildWarnings(symbol: string, rec?: MarketRecommendationItem, open?: boolean): string[] {
+function formatPf(seg: BacktestSegmentSummary): string {
+  if (seg.profitFactorInfinite) return '∞'
+  return seg.profitFactor === null ? '0.00' : seg.profitFactor.toFixed(2)
+}
+
+function backtestBadge(res?: BacktestResult): { label: string; cls: string } | null {
+  if (!res) return null
+  if (res.status === 'PASSED' && res.passed && !res.expired && !res.configChanged) {
+    return { label: 'PASSED', cls: 'border-mint/30 bg-[#1a2d29] text-mint' }
+  }
+  if (res.status === 'PASSED' && (res.expired || res.configChanged)) {
+    return { label: 'EXPIRED', cls: 'border-amber/30 bg-[#32281f] text-amber' }
+  }
+  if (res.status === 'NOT_ENOUGH_DATA') {
+    return { label: 'NOT ENOUGH DATA', cls: 'border-amber/30 bg-[#32281f] text-amber' }
+  }
+  return { label: 'FAILED', cls: 'border-rose/30 bg-[#33222d] text-rose' }
+}
+
+function buildWarnings(symbol: string, rec?: MarketRecommendationItem, open?: boolean, bt?: BacktestResult): string[] {
   const warnings: string[] = []
+  const btValid = Boolean(bt ? (bt.status === 'PASSED' && bt.passed && !bt.expired && !bt.configChanged) : rec?.backtested)
   if (rec) {
     warnings.push(...rec.reasons)
-    if (!rec.backtested) {
-      warnings.push('Not backtested — the bot cannot start on it (manual demo orders remain allowed within limits).')
-    }
-  } else {
-    if (open === false) warnings.push('Market is closed or its quote is stale.')
-    if (symbol !== 'EURUSDm') {
-      warnings.push('Not backtested — the bot cannot start on it (manual demo orders remain allowed within limits).')
-    }
+  } else if (open === false) {
+    warnings.push('Market is closed or its quote is stale.')
+  }
+  if (!btValid) {
+    warnings.push('No valid passing backtest — the bot cannot start on it (manual demo orders remain allowed within limits).')
+  }
+  if (!rec) {
     warnings.push('Not scanned by Market recommendation yet.')
   }
   return warnings
+}
+
+function SegmentCard({ seg }: { seg: BacktestSegmentSummary }) {
+  return <div className="rounded-lg border border-line bg-canvas p-3">
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <p className="text-xs font-semibold text-ink">{seg.label}</p>
+      <p className="font-mono text-[11px] text-muted">{seg.start} → {seg.end}</p>
+    </div>
+    <dl className="mt-2.5 grid grid-cols-2 gap-x-3 gap-y-2 text-xs sm:grid-cols-3">
+      <div><dt className="text-muted">Trades</dt><dd className="font-mono font-semibold text-ink">{seg.trades} ({seg.wins}W/{seg.losses}L)</dd></div>
+      <div><dt className="text-muted">Win rate</dt><dd className="font-mono font-semibold text-ink">{seg.winRatePct.toFixed(1)}%</dd></div>
+      <div><dt className="text-muted">Profit factor</dt><dd className="font-mono font-semibold text-ink">{formatPf(seg)}</dd></div>
+      <div><dt className="text-muted">Net result</dt><dd className={`font-mono font-semibold ${seg.netAbs > 0 ? 'text-mint' : seg.netAbs < 0 ? 'text-rose' : 'text-ink'}`}>{seg.netAbs >= 0 ? '+' : ''}{seg.netAbs.toFixed(2)} ({seg.netPct >= 0 ? '+' : ''}{seg.netPct.toFixed(2)}%)</dd></div>
+      <div><dt className="text-muted">Max drawdown</dt><dd className={`font-mono font-semibold ${seg.maxDdPct > 10 ? 'text-rose' : 'text-ink'}`}>{seg.maxDdPct.toFixed(2)}%</dd></div>
+      <div><dt className="text-muted">Skipped</dt><dd className="font-mono font-semibold text-ink">{seg.skipped} <span className="font-normal text-muted">(risk {seg.skippedRisk})</span></dd></div>
+    </dl>
+  </div>
 }
 
 export function MarketSearchBar({
@@ -29,19 +65,25 @@ export function MarketSearchBar({
   myMarkets,
   activeBotSymbol,
   recommendations,
+  backtestResults,
+  backtestBusy,
   switchGuards,
   listMt5Markets,
   onAddMarket,
   onRequestSwitch,
+  onRunBacktest,
 }: {
   connected: boolean
   myMarkets: MyMarket[]
   activeBotSymbol: string | null
   recommendations?: MarketRecommendationItem[]
+  backtestResults?: Record<string, BacktestResult>
+  backtestBusy?: boolean
   switchGuards: MarketSwitchGuards
   listMt5Markets: (params: { search?: string; category?: string; page?: number }, signal?: AbortSignal) => Promise<Mt5CatalogPage>
   onAddMarket: (item: Mt5CatalogItem) => void
   onRequestSwitch: (req: SwitchMarketRequest) => void
+  onRunBacktest?: (symbol: string) => void
 }) {
   const [search, setSearch] = useState('')
   const [open, setOpen] = useState(false)
@@ -171,21 +213,32 @@ export function MarketSearchBar({
                 disabled={added}
                 onClick={() => onAddMarket(item)}
               >{added ? 'Added' : 'Add'}</button>
+              {onRunBacktest && <button
+                type="button"
+                className={btn}
+                disabled={!connected || Boolean(backtestBusy)}
+                onClick={() => {
+                  setOpen(false)
+                  onRunBacktest(item.symbol)
+                }}
+              >Backtest</button>}
               <UseMarketButton
                 symbol={item.symbol}
                 active={isActive}
                 guards={switchGuards}
                 onRequest={() => {
+                  const bt = backtestResults?.[item.symbol]
+                  const btValid = Boolean(bt ? (bt.status === 'PASSED' && bt.passed && !bt.expired && !bt.configChanged) : rec?.backtested)
                   setOpen(false)
                   onRequestSwitch({
                     symbol: item.symbol,
                     description: item.description,
                     category: item.category,
                     fromSearch: !added,
-                    backtested: rec?.backtested ?? item.symbol === 'EURUSDm',
+                    backtested: btValid,
                     open: item.open,
                     recommended: rec?.qualifies,
-                    warnings: buildWarnings(item.symbol, rec, item.open),
+                    warnings: buildWarnings(item.symbol, rec, item.open, bt),
                   })
                 }}
               />
@@ -198,30 +251,49 @@ export function MarketSearchBar({
 }
 
 export function MyMarketsSection({
+  connected,
   myMarkets,
   selectedSymbol,
   activeBotSymbol,
   openPositionSymbols,
   unavailableSymbols,
   recommendations,
+  backtestJob,
+  backtestResults,
+  backtestQueueRemaining,
+  backtestNotice,
   switchGuards,
   onRemoveMarket,
   onOpenOnTrade,
   onRequestSwitch,
+  onRunBacktest,
+  onRunBacktestAll,
+  onCancelBacktest,
 }: {
+  connected: boolean
   myMarkets: MyMarket[]
   selectedSymbol: string
   activeBotSymbol: string | null
   openPositionSymbols: ReadonlySet<string>
   unavailableSymbols: ReadonlySet<string>
   recommendations?: MarketRecommendationItem[]
+  backtestJob?: BacktestJob
+  backtestResults?: Record<string, BacktestResult>
+  backtestQueueRemaining?: number
+  backtestNotice?: string
   switchGuards: MarketSwitchGuards
   onRemoveMarket: (symbol: string) => string | null
   onOpenOnTrade: (symbol: string) => void
   onRequestSwitch: (req: SwitchMarketRequest) => void
+  onRunBacktest?: (symbol: string) => void
+  onRunBacktestAll?: () => void
+  onCancelBacktest?: () => void
 }) {
   const [removeNotice, setRemoveNotice] = useState('')
+  const [expandedSymbol, setExpandedSymbol] = useState<string | null>(null)
   const recMap = new Map((recommendations ?? []).map((r) => [r.symbol, r]))
+  const running = backtestJob?.status === 'running'
+  const sortedResults = Object.values(backtestResults ?? {}).sort((a, b) => b.testedAt - a.testedAt)
 
   function handleRemove(symbol: string) {
     const reason = onRemoveMarket(symbol)
@@ -232,10 +304,31 @@ export function MyMarketsSection({
     <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
       <div>
         <h2 id="my-markets-title" className="text-base font-semibold">My markets <span className="ml-1 text-muted">({myMarkets.length})</span></h2>
-        <p className="text-xs text-muted">Shared across the Trade chart, Decision Log, Knowledge Base, and Strategy Chat. Click a market to open it on the Trade page.</p>
+        <p className="text-xs text-muted">Shared across the Trade chart, Decision Log, Knowledge Base, and Strategy Chat. The bot can start only on markets with a valid passing backtest (30-day expiry).</p>
       </div>
+      {onRunBacktestAll && <div className="flex flex-wrap items-center gap-2">
+        {running && onCancelBacktest
+          ? <button type="button" className={`${btn} border-rose/40 text-rose`} onClick={onCancelBacktest}>Cancel backtest</button>
+          : <button type="button" className={btn} disabled={!connected || myMarkets.length === 0} onClick={onRunBacktestAll}>Backtest my markets</button>}
+      </div>}
     </div>
+
+    {running && backtestJob && <div role="status" className="mb-3 rounded-lg border border-violet/35 bg-[#241d34] px-3 py-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+        <span className="font-semibold text-violet">Backtesting {backtestJob.symbol}… {backtestJob.progress.toFixed(0)}%</span>
+        <span className="text-muted">
+          {backtestJob.stage}
+          {typeof backtestQueueRemaining === 'number' && backtestQueueRemaining > 0 ? ` · ${backtestQueueRemaining} queued` : ''}
+        </span>
+      </div>
+      <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-canvas">
+        <div className="h-full rounded-full bg-violet transition-all" style={{ width: `${Math.max(2, Math.min(100, backtestJob.progress))}%` }} />
+      </div>
+    </div>}
+
+    {backtestNotice && <p role="status" className="mb-3 rounded-lg border border-amber/30 bg-[#32281f] px-3 py-2 text-xs text-amber">{backtestNotice}</p>}
     {removeNotice && <p role="alert" className="mb-3 rounded-lg border border-amber/30 bg-[#32281f] px-3 py-2 text-xs text-amber">{removeNotice}</p>}
+
     <div className="grid gap-2.5 sm:grid-cols-2 xl:grid-cols-3">
       {myMarkets.map((item) => {
         const isUnavailable = unavailableSymbols.has(item.symbol)
@@ -243,11 +336,15 @@ export function MyMarketsSection({
         const hasOpenPos = openPositionSymbols.has(item.symbol)
         const isSelected = selectedSymbol === item.symbol
         const rec = recMap.get(item.symbol)
+        const bt = backtestResults?.[item.symbol]
+        const badge = backtestBadge(bt)
+        const btValid = Boolean(bt ? (bt.status === 'PASSED' && bt.passed && !bt.expired && !bt.configChanged) : rec?.backtested)
         return <div key={item.symbol} className={`flex flex-col gap-2.5 rounded-lg border px-3 py-2.5 ${isSelected ? 'border-violet/60 bg-[#241d34]' : 'border-line bg-canvas'}`}>
           <div className="flex items-start justify-between gap-2">
             <button type="button" onClick={() => onOpenOnTrade(item.symbol)} className="min-w-0 flex-1 text-left">
               <span className="flex flex-wrap items-center gap-1.5 font-display text-sm font-bold text-ink">
                 {item.symbol}
+                {badge && <span className={`rounded border px-1.5 py-0.5 text-[10px] font-bold ${badge.cls}`}>{badge.label}</span>}
                 {isUnavailable && <span className="rounded bg-[#33222d] px-1.5 py-0.5 text-[10px] font-bold text-rose">Unavailable</span>}
                 {isBotMarket && <span className="rounded bg-[#29213d] px-1.5 py-0.5 text-[10px] font-bold text-violet">BOT</span>}
                 {hasOpenPos && <span className="rounded bg-[#32281f] px-1.5 py-0.5 text-[10px] font-bold text-amber">OPEN</span>}
@@ -264,7 +361,26 @@ export function MyMarketsSection({
               aria-label={`Remove ${item.symbol}`}
             >Remove</button>
           </div>
-          <div className="flex items-center justify-end border-t border-line/60 pt-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line/60 pt-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {onRunBacktest && <button
+                type="button"
+                className={btn}
+                disabled={!connected || running || isUnavailable}
+                onClick={(event) => {
+                  event.stopPropagation()
+                  onRunBacktest(item.symbol)
+                }}
+              >Backtest</button>}
+              {bt && <button
+                type="button"
+                className={btn}
+                onClick={(event) => {
+                  event.stopPropagation()
+                  setExpandedSymbol((prev) => (prev === item.symbol ? null : item.symbol))
+                }}
+              >{expandedSymbol === item.symbol ? 'Hide' : 'Results'}</button>}
+            </div>
             <UseMarketButton
               symbol={item.symbol}
               active={isBotMarket}
@@ -274,15 +390,49 @@ export function MyMarketsSection({
                 symbol: item.symbol,
                 description: item.description,
                 category: item.category,
-                backtested: rec?.backtested ?? item.symbol === 'EURUSDm',
+                backtested: btValid,
                 open: rec?.open,
                 recommended: rec?.qualifies,
-                warnings: buildWarnings(item.symbol, rec, rec?.open),
+                warnings: buildWarnings(item.symbol, rec, rec?.open, bt),
               })}
             />
           </div>
         </div>
       })}
     </div>
+
+    {sortedResults.length > 0 && <div className="mt-4 border-t border-line pt-4">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-sm font-semibold text-ink">Backtest results</h3>
+        <p className="text-[11px] text-muted">Pass requires newest 30%: ≥30 trades, net &gt; 0, PF ≥ 1.2, DD ≤ 10%, and older 70% profitable. Expires after 30 days or rule/cost change.</p>
+      </div>
+      <div className="space-y-3">
+        {sortedResults
+          .filter((res) => expandedSymbol === null || expandedSymbol === res.symbol)
+          .map((res) => {
+            const badge = backtestBadge(res)
+            return <div key={res.symbol} className="rounded-lg border border-line bg-[#181722] p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-display text-sm font-bold text-ink">{res.symbol}</span>
+                  {badge && <span className={`rounded border px-1.5 py-0.5 text-[10px] font-bold ${badge.cls}`}>{badge.label}</span>}
+                </div>
+                <span className="text-[11px] text-muted">
+                  Equity {res.equity.toFixed(2)} · {res.h1Bars} H1 / {res.h4Bars} H4 bars · {new Date(res.testedAt * 1000).toLocaleDateString()}
+                </span>
+              </div>
+              {res.reasons.length > 0 && <ul className="mt-2 list-disc space-y-0.5 pl-4 text-xs text-amber">
+                {res.reasons.map((r) => <li key={r}>{r}</li>)}
+              </ul>}
+              {res.expired && <p className="mt-1.5 text-xs text-amber">This pass has expired (older than 30 days). Run a new backtest.</p>}
+              {res.configChanged && <p className="mt-1.5 text-xs text-amber">Strategy, risk rules, or symbol costs changed. Run a new backtest.</p>}
+              {(res.older || res.newer) && <div className="mt-3 grid gap-2.5 lg:grid-cols-2">
+                {res.older && <SegmentCard seg={res.older} />}
+                {res.newer && <SegmentCard seg={res.newer} />}
+              </div>}
+            </div>
+          })}
+      </div>
+    </div>}
   </section>
 }

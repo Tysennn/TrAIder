@@ -788,13 +788,14 @@ class DemoBotTests(unittest.TestCase):
     def clear_news(self, now):
         return {"updatedAt": now, "events": []}
 
-    def make_bridge(self, mt5, *, allow_demo_trading=True):
+    def make_bridge(self, mt5, *, allow_demo_trading=True, backtest_store_path=None):
         return bridge["create_bridge"](
             mt5,
             ORIGIN,
             allow_demo_trading=allow_demo_trading,
             store_path=self.store,
             demo_state_path=self.demo_state,
+            backtest_store_path=backtest_store_path or (Path(self.tmp.name) / "backtests.json"),
             news_provider=self.clear_news,
             now_fn=lambda: self.now,
         )
@@ -804,7 +805,25 @@ class DemoBotTests(unittest.TestCase):
             h4_rates=make_h4_trend_rates("Buy", end_time=self.latest_h4),
             h1_rates=make_h1_breakout_rates("Buy", end_time=self.latest_h1),
         )
-        app1 = self.make_bridge(mt5)
+        bt_path = Path(self.tmp.name) / "backtests.json"
+        key = bridge["_account_key"](self.SERVER, self.LOGIN)
+        info = mt5.symbol_info("EURUSDm")
+        bridge["save_backtest_store"](bt_path, {
+            "accounts": {
+                key: {
+                    "EURUSDm": {
+                        "symbol": "EURUSDm",
+                        "status": "PASSED",
+                        "passed": True,
+                        "reasons": [],
+                        "testedAt": int(self.now),
+                        "expiresAt": int(self.now) + bridge["BACKTEST_PASS_TTL_SECONDS"],
+                        "configHash": bridge["_backtest_config_hash"]("EURUSDm", info),
+                    }
+                }
+            }
+        })
+        app1 = self.make_bridge(mt5, backtest_store_path=bt_path)
         self.assertFalse(app1._bot.snapshot()["running"])
         start_res = call_mcp_tool(app1, "start_demo_bot", {"login": self.LOGIN, "server": self.SERVER})
         self.assertEqual(start_res["status"], "ok")
@@ -1191,7 +1210,8 @@ class MarketRecommendationTests(unittest.TestCase):
 
         by_sym = {m["symbol"]: m for m in res["markets"]}
         self.assertFalse(by_sym["AUDUSDm"]["backtested"])
-        self.assertTrue(by_sym["EURUSDm"]["backtested"])
+        # EURUSDm no longer gets an automatic pass without a valid saved backtest.
+        self.assertFalse(by_sym["EURUSDm"]["backtested"])
         self.assertFalse(by_sym["GBPUSDm"]["qualifies"])
         self.assertIn("Spread", " ".join(by_sym["GBPUSDm"]["reasons"]))
         self.assertFalse(by_sym["USDCADm"]["qualifies"])
@@ -1427,8 +1447,8 @@ class SharedSpreadRuleTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_bridge_version_bumped_to_2_4_0(self):
-        self.assertEqual(bridge["BRIDGE_VERSION"], "2.4.0")
+    def test_bridge_version_bumped_to_2_5_0(self):
+        self.assertEqual(bridge["BRIDGE_VERSION"], "2.5.0")
 
     def test_check_spread_allowed_helper_rules(self):
         fn = bridge["_check_spread_allowed"]
@@ -1557,6 +1577,164 @@ class SharedSpreadRuleTests(unittest.TestCase):
         self.assertFalse(by_sym["EURUSDm"]["qualifies"])
         self.assertIn("20 pts", " ".join(by_sym["EURUSDm"]["reasons"]))
         self.assertTrue(by_sym["GBPUSDm"]["qualifies"])
+
+
+class BacktestEngineTests(unittest.TestCase):
+    LOGIN = "12345678"
+    SERVER = "Exness-MT5Trial"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = Path(self.tmp.name) / "paired.json"
+        self.demo_state = Path(self.tmp.name) / "demo.json"
+        self.bt_store = Path(self.tmp.name) / "backtests.json"
+        self.now = 1767268800.0  # 2026-01-01 12:00 UTC
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _info(self, **overrides):
+        base = dict(
+            point=0.00001,
+            trade_tick_value=1.0,
+            trade_tick_size=0.00001,
+            trade_contract_size=100000.0,
+            volume_min=0.01,
+            volume_max=100.0,
+            volume_step=0.01,
+            swap_long=-2.0,
+            swap_short=0.5,
+            swap_mode=1,
+            spread=8,
+        )
+        base.update(overrides)
+        return Row(**base)
+
+    def _save_pass(self, key: str, symbol: str, info, *, tested_at: float | None = None, status: str = "PASSED", passed: bool = True):
+        ts = int(self.now if tested_at is None else tested_at)
+        store = {
+            "accounts": {
+                key: {
+                    symbol: {
+                        "symbol": symbol,
+                        "status": status,
+                        "passed": passed,
+                        "reasons": [] if passed else ["Test failure"],
+                        "older": {"label": "Older 70%", "netAbs": 50.0, "trades": 40},
+                        "newer": {"label": "Newest 30%", "netAbs": 40.0, "trades": 35, "profitFactor": 1.4, "maxDdPct": 5.0},
+                        "testedAt": ts,
+                        "expiresAt": ts + bridge["BACKTEST_PASS_TTL_SECONDS"],
+                        "configHash": bridge["_backtest_config_hash"](symbol, info),
+                    }
+                }
+            }
+        }
+        bridge["save_backtest_store"](self.bt_store, store)
+
+    def test_eurusdm_gets_no_automatic_pass_and_bot_requires_valid_pass(self):
+        mt5 = FakeMt5(equity=10000.0)
+        info = self._info()
+        orig_symbol_info = mt5.symbol_info
+        mt5.symbol_info = lambda n: info if n == "EURUSDm" else orig_symbol_info(n)
+
+        app = bridge["create_bridge"](
+            mt5, ORIGIN, allow_demo_trading=True,
+            store_path=self.store, demo_state_path=self.demo_state, backtest_store_path=self.bt_store,
+            news_provider=lambda now: {"updatedAt": now, "events": []},
+            now_fn=lambda: self.now,
+        )
+
+        # Without a saved pass, EURUSDm cannot start the bot.
+        res_no_bt = call_mcp_tool(app, "start_demo_bot", {"login": self.LOGIN, "server": self.SERVER})
+        self.assertEqual(res_no_bt["status"], "not_backtested")
+        self.assertFalse(app._bot.snapshot()["running"])
+
+        key = bridge["_account_key"](self.SERVER, self.LOGIN)
+
+        # Expired (>30 days) pass must still block the bot.
+        self._save_pass(key, "EURUSDm", info, tested_at=self.now - (31 * 86400))
+        res_expired = call_mcp_tool(app, "start_demo_bot", {"login": self.LOGIN, "server": self.SERVER})
+        self.assertEqual(res_expired["status"], "not_backtested")
+        self.assertIn("expired", res_expired["message"].lower())
+
+        # Changed symbol cost (swap_long) changes configHash and blocks the bot.
+        self._save_pass(key, "EURUSDm", info, tested_at=self.now)
+        changed_info = self._info(swap_long=-9.5)
+        mt5.symbol_info = lambda n: changed_info if n == "EURUSDm" else orig_symbol_info(n)
+        res_changed = call_mcp_tool(app, "start_demo_bot", {"login": self.LOGIN, "server": self.SERVER})
+        self.assertEqual(res_changed["status"], "not_backtested")
+        self.assertIn("changed", res_changed["message"].lower())
+
+        # Valid pass with matching configHash allows the bot to start.
+        mt5.symbol_info = lambda n: info if n == "EURUSDm" else orig_symbol_info(n)
+        res_ok = call_mcp_tool(app, "start_demo_bot", {"login": self.LOGIN, "server": self.SERVER})
+        self.assertEqual(res_ok["status"], "ok")
+        self.assertTrue(app._bot.snapshot()["running"])
+        call_mcp_tool(app, "stop_demo_bot", {"login": self.LOGIN, "server": self.SERVER})
+
+    def test_backtest_insufficient_data_returns_not_enough_data(self):
+        result = bridge["run_trend_breakout_backtest"](
+            symbol="EURUSDm",
+            h1_bars=[],
+            h4_bars=[],
+            info=self._info(),
+            initial_equity=10000.0,
+            now=self.now,
+        )
+        self.assertEqual(result["status"], "NOT_ENOUGH_DATA")
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["reasons"][0].startswith("Insufficient history"), True)
+
+    def test_background_backtest_runs_persists_and_supports_cancel(self):
+        mt5 = FakeMt5(equity=10000.0)
+        info = self._info()
+        orig_symbol_info = mt5.symbol_info
+        mt5.symbol_info = lambda n: info if n == "EURUSDm" else orig_symbol_info(n)
+        # Provide minimal H1/H4 bars via copy_rates_range so background thread completes cleanly.
+        mt5.copy_rates_range = lambda *_args, **_kwargs: [
+            {"time": int(self.now) - 3600 * (20 - i), "open": 1.1, "high": 1.101, "low": 1.099, "close": 1.1, "spread": 8}
+            for i in range(20)
+        ]
+
+        app = bridge["create_bridge"](
+            mt5, ORIGIN, allow_demo_trading=True,
+            store_path=self.store, demo_state_path=self.demo_state, backtest_store_path=self.bt_store,
+            news_provider=lambda now: {"updatedAt": now, "events": []},
+            now_fn=lambda: self.now,
+        )
+        started = call_mcp_tool(app, "start_market_backtest", {"login": self.LOGIN, "server": self.SERVER, "symbol": "EURUSDm"})
+        self.assertEqual(started["status"], "started")
+
+        # Poll until background thread finishes (non-blocking).
+        import time as _time
+        deadline = _time.time() + 5.0
+        snap = None
+        while _time.time() < deadline:
+            snap = call_mcp_tool(app, "get_backtest_status", {"login": self.LOGIN, "server": self.SERVER})
+            if snap["job"]["status"] != "running":
+                break
+            _time.sleep(0.05)
+        self.assertIsNotNone(snap)
+        self.assertEqual(snap["job"]["status"], "completed")
+        self.assertIn("EURUSDm", snap["results"])
+        self.assertEqual(snap["results"]["EURUSDm"]["status"], "NOT_ENOUGH_DATA")
+
+        # Cancel when idle returns idle cleanly.
+        cancel_res = call_mcp_tool(app, "cancel_backtest", {"login": self.LOGIN, "server": self.SERVER})
+        self.assertEqual(cancel_res["status"], "idle")
+
+    def test_backtest_swap_helper_calculates_points_and_currency_modes(self):
+        fn = bridge["_compute_daily_swap"]
+        pts_swap = fn(
+            side="Buy", lot=0.10, price=1.10, swap_long=-5.0, swap_short=1.0, swap_mode=1,
+            point=0.00001, value_per_price_unit_per_lot=100000.0, contract_size=100000.0, days=2,
+        )
+        self.assertAlmostEqual(pts_swap, -1.0)
+        ccy_swap = fn(
+            side="Sell", lot=0.10, price=1.10, swap_long=-5.0, swap_short=3.0, swap_mode=2,
+            point=0.00001, value_per_price_unit_per_lot=100000.0, contract_size=100000.0, days=1,
+        )
+        self.assertAlmostEqual(ccy_swap, 0.3)
 
 
 if __name__ == "__main__":
