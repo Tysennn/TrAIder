@@ -25,7 +25,7 @@ HOST = "127.0.0.1"
 PORT = 8765
 MCP_PATH = "/mcp"
 PAIR_PATH = "/pair"
-BRIDGE_VERSION = "2.6.0"
+BRIDGE_VERSION = "2.7.0"
 MAX_UPDATE_BODY_BYTES = 512 * 1024
 MAX_PAIR_BODY_BYTES = 256
 PAIR_TIMEOUT_SECONDS = 60.0
@@ -56,6 +56,13 @@ SYMBOL_CURRENCIES: dict[str, tuple[str, ...]] = {
 }
 BACKTEST_YEARS = 3.0
 BACKTEST_H4_WARMUP_DAYS = 120
+BACKTEST_H1_WARMUP_DAYS = 15
+BACKTEST_M15_WARMUP_DAYS = 3
+HISTORY_FETCH_TIME_LIMIT_SECONDS = 90.0
+HISTORY_RETRY_WAIT_SECONDS = 0.75
+HISTORY_CHUNK_MAX_RETRIES = 3
+RECOMMENDED_MAX_BARS = 100000
+BACKTEST_MIN_SPAN_DAYS = 950
 BACKTEST_PASS_TTL_SECONDS = 30 * 24 * 60 * 60
 BACKTEST_MIN_NEW_TRADES = 30
 BACKTEST_MIN_PROFIT_FACTOR = 1.2
@@ -2691,6 +2698,159 @@ def run_all_strategies_backtest(
     }
 
 
+def _diagnose_history_issue(
+    *,
+    timeframe: str,
+    bar_count: int,
+    min_required: int,
+    span_days: int,
+    terminal_connected: bool,
+    max_bars: int | None,
+) -> tuple[str | None, str | None]:
+    """Return (issue, fix) when history is missing or shorter than ~3 years. Never modifies MT5."""
+    if not terminal_connected:
+        return (
+            "MT5 terminal is disconnected.",
+            "Open MetaTrader 5, check your internet connection, and sign in to your Exness account.",
+        )
+    if max_bars is not None and max_bars > 0:
+        target = RECOMMENDED_MAX_BARS if timeframe == "M15" else max(min_required, 30000 if timeframe == "H1" else 8000)
+        if max_bars < target and (bar_count < min_required or span_days < BACKTEST_MIN_SPAN_DAYS):
+            return (
+                f"MT5 'Max bars in chart' is too low ({max_bars:,}; recommend {target:,}+ for 3 years of {timeframe}).",
+                "In MT5, open Tools → Options → Charts, set 'Max bars in chart' to Unlimited (or at least 100,000), then restart MT5.",
+            )
+    if bar_count < min_required:
+        return (
+            f"Broker history too short for {timeframe} ({bar_count:,} bars; need at least {min_required:,}).",
+            "Wait a few minutes for MT5 to finish syncing history, or test another market with deeper broker history.",
+        )
+    if span_days < BACKTEST_MIN_SPAN_DAYS:
+        return (
+            f"Broker history spans {span_days} days on {timeframe} (less than 3 years).",
+            "Results use only the available broker history without filling gaps. Test a symbol with 3+ years of history if needed.",
+        )
+    return None, None
+
+
+def _build_timeframe_coverage(
+    *,
+    timeframe: str,
+    bars: list[dict[str, Any]],
+    min_required: int,
+    terminal_connected: bool,
+    max_bars: int | None,
+) -> dict[str, Any]:
+    count = len(bars)
+    if count > 0:
+        times = [int(b["time"]) for b in bars]
+        first_ts = min(times)
+        last_ts = max(times)
+        first_date = datetime.fromtimestamp(first_ts, tz=timezone.utc).strftime("%Y-%m-%d")
+        last_date = datetime.fromtimestamp(last_ts, tz=timezone.utc).strftime("%Y-%m-%d")
+        span_days = max(0, (last_ts - first_ts) // 86400)
+    else:
+        first_date = None
+        last_date = None
+        span_days = 0
+    issue, fix = _diagnose_history_issue(
+        timeframe=timeframe,
+        bar_count=count,
+        min_required=min_required,
+        span_days=span_days,
+        terminal_connected=terminal_connected,
+        max_bars=max_bars,
+    )
+    return {
+        "timeframe": timeframe,
+        "barCount": count,
+        "minRequired": min_required,
+        "firstDate": first_date,
+        "lastDate": last_date,
+        "spanDays": span_days,
+        "sufficient": count >= min_required,
+        "issue": issue,
+        "fix": fix,
+    }
+
+
+def _fetch_timeframe_history(
+    mt5,
+    terminal_lock: Lock,
+    *,
+    symbol: str,
+    timeframe: int,
+    start_dt: datetime,
+    end_dt: datetime,
+    chunk_days: int,
+    default_spread: int,
+    include_spread: bool,
+    cancel_event: threading.Event,
+    deadline: float,
+    retry_wait: float = HISTORY_RETRY_WAIT_SECONDS,
+    max_retries: int = HISTORY_CHUNK_MAX_RETRIES,
+    progress_cb: Callable[[float], None] | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch history in newest-first chunks with retries so MT5 downloads background bars without freezing."""
+    bars_by_time: dict[int, dict[str, Any]] = {}
+    windows: list[tuple[datetime, datetime]] = []
+    cursor_end = end_dt
+    while cursor_end > start_dt:
+        cursor_start = max(start_dt, cursor_end - timedelta(days=chunk_days))
+        windows.append((cursor_start, cursor_end))
+        cursor_end = cursor_start
+
+    total_chunks = max(1, len(windows))
+    for idx, (win_start, win_end) in enumerate(windows):
+        if cancel_event.is_set() or time.monotonic() >= deadline:
+            break
+        prev_count = -1
+        best_chunk: list[dict[str, Any]] = []
+        for attempt in range(max_retries):
+            if cancel_event.is_set() or time.monotonic() >= deadline:
+                break
+            with terminal_lock:
+                raw = mt5.copy_rates_range(symbol, timeframe, win_start, win_end)
+            chunk_len = 0 if raw is None else len(raw)
+            if chunk_len > len(best_chunk):
+                if include_spread:
+                    best_chunk = [
+                        {
+                            "time": int(b["time"]),
+                            "open": float(b["open"]),
+                            "high": float(b["high"]),
+                            "low": float(b["low"]),
+                            "close": float(b["close"]),
+                            "spread": int(b["spread"]) if int(b["spread"]) > 0 else default_spread,
+                        }
+                        for b in raw
+                    ]
+                else:
+                    best_chunk = [
+                        {
+                            "time": int(b["time"]),
+                            "open": float(b["open"]),
+                            "high": float(b["high"]),
+                            "low": float(b["low"]),
+                            "close": float(b["close"]),
+                        }
+                        for b in raw
+                    ]
+            # Stop retrying this chunk once MT5 returns bars and count stops increasing.
+            if chunk_len > 0 and chunk_len == prev_count:
+                break
+            prev_count = chunk_len
+            if attempt + 1 < max_retries and time.monotonic() < deadline:
+                cancel_event.wait(retry_wait)
+
+        for bar in best_chunk:
+            bars_by_time[bar["time"]] = bar
+        if progress_cb is not None:
+            progress_cb((idx + 1) / total_chunks)
+
+    return [bars_by_time[t] for t in sorted(bars_by_time)]
+
+
 class _BacktestManager:
     """Runs one background read-only backtest at a time with progress and cancel support."""
 
@@ -2702,12 +2862,18 @@ class _BacktestManager:
         store_path: Path,
         store_lock: Lock,
         now_fn: Callable[[], float],
+        history_retry_wait: float = HISTORY_RETRY_WAIT_SECONDS,
+        history_time_limit: float = HISTORY_FETCH_TIME_LIMIT_SECONDS,
+        history_max_retries: int = HISTORY_CHUNK_MAX_RETRIES,
     ):
         self._mt5 = mt5
         self._terminal_lock = terminal_lock
         self._store_path = store_path
         self._store_lock = store_lock
         self._now_fn = now_fn
+        self._history_retry_wait = history_retry_wait
+        self._history_time_limit = history_time_limit
+        self._history_max_retries = history_max_retries
         self._lock = Lock()
         self._thread: threading.Thread | None = None
         self._cancel = threading.Event()
@@ -2789,62 +2955,28 @@ class _BacktestManager:
     def _run(self, login: str, server: str, symbol: str, cancel_event: threading.Event, job_id: str) -> None:
         key = _account_key(server, login)
         try:
-            # Brief lock to fetch MT5 history and symbol metadata without freezing live ticks.
+            # Brief lock: verify account, select symbol in Market Watch, and read terminal info.
             with self._terminal_lock:
-                def fetch(account):
-                    info = _get_symbol_for_trading(self._mt5, symbol)
+                def prepare(account):
+                    term = self._mt5.terminal_info()
+                    term_connected = True if term is None else bool(getattr(term, "connected", True))
+                    raw_max_bars = getattr(term, "maxbars", None) if term is not None else None
+                    max_bars = int(raw_max_bars) if isinstance(raw_max_bars, (int, float)) and not isinstance(raw_max_bars, bool) else None
+                    if not term_connected:
+                        return {
+                            "error": "MT5 terminal is disconnected. Open MetaTrader 5, check your internet connection, and sign in to your Exness account.",
+                        }
+                    info = self._mt5.symbol_info(symbol)
                     if info is None:
-                        return {"error": f"Symbol {symbol} is not offered by this broker."}
-                    end_dt = datetime.fromtimestamp(self._now_fn(), tz=timezone.utc)
-                    start_dt = end_dt - timedelta(days=int(BACKTEST_YEARS * 365.25))
-                    h1_raw = self._mt5.copy_rates_range(symbol, getattr(self._mt5, "TIMEFRAME_H1", 16385), start_dt, end_dt)
-                    h4_raw = self._mt5.copy_rates_range(
-                        symbol,
-                        getattr(self._mt5, "TIMEFRAME_H4", 16388),
-                        start_dt - timedelta(days=BACKTEST_H4_WARMUP_DAYS),
-                        end_dt,
-                    )
-                    m15_raw = self._mt5.copy_rates_range(
-                        symbol,
-                        getattr(self._mt5, "TIMEFRAME_M15", 15),
-                        start_dt,
-                        end_dt,
-                    )
+                        return {
+                            "error": f"Symbol {symbol} is unavailable in MT5. Add it in Market Watch and confirm your broker offers it.",
+                        }
+                    if not self._mt5.symbol_select(symbol, True):
+                        return {
+                            "error": f"Could not select {symbol} in MT5 Market Watch. Check your MT5 connection and symbol visibility.",
+                        }
                     equity = _safe_float(getattr(account, "equity", 0.0), 0.0)
                     default_spread = int(getattr(info, "spread", 0) or 0)
-                    h1_bars = [] if h1_raw is None else [
-                        {
-                            "time": int(b["time"]),
-                            "open": float(b["open"]),
-                            "high": float(b["high"]),
-                            "low": float(b["low"]),
-                            "close": float(b["close"]),
-                            "spread": int(b["spread"]) if int(b["spread"]) > 0 else default_spread,
-                        }
-                        for b in h1_raw
-                    ]
-                    h4_bars = [] if h4_raw is None else [
-                        {
-                            "time": int(b["time"]),
-                            "open": float(b["open"]),
-                            "high": float(b["high"]),
-                            "low": float(b["low"]),
-                            "close": float(b["close"]),
-                        }
-                        for b in h4_raw
-                    ]
-                    m15_bars = [] if m15_raw is None else [
-                        {
-                            "time": int(b["time"]),
-                            "open": float(b["open"]),
-                            "high": float(b["high"]),
-                            "low": float(b["low"]),
-                            "close": float(b["close"]),
-                            "spread": int(b["spread"]) if int(b["spread"]) > 0 else default_spread,
-                        }
-                        for b in m15_raw
-                    ]
-                    # Snapshot plain attributes so simulation runs lock-free.
                     info_snap = argparse.Namespace(
                         point=_safe_float(getattr(info, "point", 0.0)),
                         trade_tick_value=_safe_float(getattr(info, "trade_tick_value", 0.0)),
@@ -2857,9 +2989,15 @@ class _BacktestManager:
                         swap_short=_safe_float(getattr(info, "swap_short", 0.0), 0.0),
                         swap_mode=int(getattr(info, "swap_mode", 0) or 0),
                     )
-                    return {"info": info_snap, "equity": equity, "h1": h1_bars, "h4": h4_bars, "m15": m15_bars}
+                    return {
+                        "info": info_snap,
+                        "equity": equity,
+                        "defaultSpread": default_spread,
+                        "terminalConnected": term_connected,
+                        "maxBars": max_bars,
+                    }
 
-                fetched = verify_account(self._mt5, login, server, fetch)
+                meta = verify_account(self._mt5, login, server, prepare)
 
             if cancel_event.is_set():
                 with self._lock:
@@ -2867,12 +3005,85 @@ class _BacktestManager:
                         self._job.update({"status": "canceled", "stage": "Canceled", "finishedAt": int(self._now_fn())})
                 return
 
-            if not isinstance(fetched, dict) or "info" not in fetched:
-                err_msg = fetched.get("error") or fetched.get("message") or fetched.get("status") or "Failed to read MT5 history."
+            if not isinstance(meta, dict) or "info" not in meta:
+                err_msg = meta.get("error") or meta.get("message") or meta.get("status") or "Failed to read MT5 symbol."
                 with self._lock:
                     if self._job.get("jobId") == job_id:
                         self._job.update({"status": "failed", "error": str(err_msg), "stage": "Failed", "finishedAt": int(self._now_fn())})
                 return
+
+            # Chunked download outside terminal_lock between retries so live quotes never freeze.
+            end_dt = datetime.fromtimestamp(self._now_fn(), tz=timezone.utc)
+            base_start = end_dt - timedelta(days=int(BACKTEST_YEARS * 365.25))
+            deadline = time.monotonic() + self._history_time_limit
+            default_spread = meta["defaultSpread"]
+            common_fetch = dict(
+                symbol=symbol,
+                end_dt=end_dt,
+                default_spread=default_spread,
+                cancel_event=cancel_event,
+                deadline=deadline,
+                retry_wait=self._history_retry_wait,
+                max_retries=self._history_max_retries,
+            )
+
+            self._update_progress(job_id, 4.0, "Downloading H4 history")
+            h4_bars = _fetch_timeframe_history(
+                self._mt5, self._terminal_lock,
+                timeframe=getattr(self._mt5, "TIMEFRAME_H4", 16388),
+                start_dt=base_start - timedelta(days=BACKTEST_H4_WARMUP_DAYS),
+                chunk_days=365, include_spread=False,
+                progress_cb=lambda f: self._update_progress(job_id, 4.0 + f * 10.0, "Downloading H4 history"),
+                **common_fetch,
+            )
+            self._update_progress(job_id, 14.0, "Downloading H1 history")
+            h1_bars = _fetch_timeframe_history(
+                self._mt5, self._terminal_lock,
+                timeframe=getattr(self._mt5, "TIMEFRAME_H1", 16385),
+                start_dt=base_start - timedelta(days=BACKTEST_H1_WARMUP_DAYS),
+                chunk_days=180, include_spread=True,
+                progress_cb=lambda f: self._update_progress(job_id, 14.0 + f * 14.0, "Downloading H1 history"),
+                **common_fetch,
+            )
+            self._update_progress(job_id, 28.0, "Downloading M15 history")
+            m15_bars = _fetch_timeframe_history(
+                self._mt5, self._terminal_lock,
+                timeframe=getattr(self._mt5, "TIMEFRAME_M15", 15),
+                start_dt=base_start - timedelta(days=BACKTEST_M15_WARMUP_DAYS),
+                chunk_days=90, include_spread=True,
+                progress_cb=lambda f: self._update_progress(job_id, 28.0 + f * 17.0, "Downloading M15 history"),
+                **common_fetch,
+            )
+
+            if cancel_event.is_set():
+                with self._lock:
+                    if self._job.get("jobId") == job_id:
+                        self._job.update({"status": "canceled", "stage": "Canceled", "finishedAt": int(self._now_fn())})
+                return
+
+            coverage = {
+                "M15": _build_timeframe_coverage(
+                    timeframe="M15", bars=m15_bars, min_required=BACKTEST_MIN_M15_BARS,
+                    terminal_connected=meta["terminalConnected"], max_bars=meta["maxBars"],
+                ),
+                "H1": _build_timeframe_coverage(
+                    timeframe="H1", bars=h1_bars, min_required=BACKTEST_MIN_H1_BARS,
+                    terminal_connected=meta["terminalConnected"], max_bars=meta["maxBars"],
+                ),
+                "H4": _build_timeframe_coverage(
+                    timeframe="H4", bars=h4_bars, min_required=H4_EMA_SLOW + 10,
+                    terminal_connected=meta["terminalConnected"], max_bars=meta["maxBars"],
+                ),
+            }
+            fetched = {
+                "info": meta["info"],
+                "equity": meta["equity"],
+                "h1": h1_bars,
+                "h4": h4_bars,
+                "m15": m15_bars,
+                "coverage": coverage,
+                "maxBars": meta["maxBars"],
+            }
 
             result = run_all_strategies_backtest(
                 symbol=symbol,
@@ -2883,13 +3094,19 @@ class _BacktestManager:
                 initial_equity=fetched["equity"],
                 now=self._now_fn(),
                 cancel_event=cancel_event,
-                progress_cb=lambda pct, stage: self._update_progress(job_id, pct, stage),
+                progress_cb=lambda pct, stage: self._update_progress(job_id, 45.0 + pct * 0.55, stage),
             )
             if result is None or cancel_event.is_set():
                 with self._lock:
                     if self._job.get("jobId") == job_id:
                         self._job.update({"status": "canceled", "stage": "Canceled", "finishedAt": int(self._now_fn())})
                 return
+
+            result["dataCoverage"] = fetched["coverage"]
+            result["terminalMaxBars"] = fetched["maxBars"]
+            if any(c.get("issue") for c in fetched["coverage"].values()):
+                issues = [f"{tf}: {c['issue']}" for tf, c in fetched["coverage"].items() if c.get("issue")]
+                result["dataIssues"] = issues
 
             with self._store_lock:
                 store = load_backtest_store(self._store_path)
@@ -3963,6 +4180,8 @@ def create_bridge(
     news_provider: Callable[[float], dict[str, Any]] | None = None,
     news_path: Path | None = None,
     news_fetch_fn: Callable[[str], bytes] | None = None,
+    history_retry_wait: float = HISTORY_RETRY_WAIT_SECONDS,
+    history_max_retries: int = HISTORY_CHUNK_MAX_RETRIES,
     prompt_fn: Callable[[str, str], str] | None = None,
     update_prompt_fn: Callable[[str, str], str] | None = None,
     update_fetch_fn: Callable[[str], bytes] | None = None,
@@ -4009,6 +4228,8 @@ def create_bridge(
         store_path=resolved_backtest_store,
         store_lock=backtest_store_lock,
         now_fn=now_fn,
+        history_retry_wait=history_retry_wait,
+        history_max_retries=history_max_retries,
     )
     bot = _DemoBot(
         mt5,

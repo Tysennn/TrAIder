@@ -169,6 +169,17 @@ export type BacktestSegmentSummary = {
   totalSwap: number
   totalCommission: number
 }
+export type TimeframeCoverage = {
+  timeframe: 'M15' | 'H1' | 'H4'
+  barCount: number
+  minRequired: number
+  firstDate: string | null
+  lastDate: string | null
+  spanDays: number
+  sufficient: boolean
+  issue: string | null
+  fix: string | null
+}
 export type BacktestResult = {
   symbol: string
   strategyId?: string
@@ -182,6 +193,9 @@ export type BacktestResult = {
   recommendedStrategyId?: string | null
   summary?: string
   strategies?: Record<string, BacktestResult>
+  dataCoverage?: Partial<Record<'M15' | 'H1' | 'H4', TimeframeCoverage>>
+  terminalMaxBars?: number | null
+  dataIssues?: string[]
   reasons: string[]
   older: BacktestSegmentSummary | null
   newer: BacktestSegmentSummary | null

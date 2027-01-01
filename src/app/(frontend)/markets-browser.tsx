@@ -510,6 +510,50 @@ export function BacktestComparisonDialog({
         <button type="button" className={btn} onClick={onClose}>Close</button>
       </div>
 
+      {result.dataCoverage && <div className="mt-4 rounded-xl border border-line bg-canvas p-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-xs font-semibold uppercase tracking-wide text-muted">Data coverage (collected from MT5)</h3>
+          {typeof result.terminalMaxBars === 'number' && result.terminalMaxBars > 0 && (
+            <span className="font-mono text-[11px] text-muted">MT5 max bars: {result.terminalMaxBars.toLocaleString()}</span>
+          )}
+        </div>
+        <div className="mt-2 overflow-x-auto">
+          <table className="w-full min-w-[460px] text-left text-xs">
+            <thead>
+              <tr className="border-b border-line text-muted">
+                <th className="py-1.5 pr-3 font-semibold">Timeframe</th>
+                <th className="py-1.5 pr-3 font-semibold">First date</th>
+                <th className="py-1.5 pr-3 font-semibold">Last date</th>
+                <th className="py-1.5 pr-3 text-right font-semibold">Bars</th>
+                <th className="py-1.5 font-semibold">Status</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-line/60">
+              {(['M15', 'H1', 'H4'] as const).map((tf) => {
+                const cov = result.dataCoverage?.[tf]
+                if (!cov) return null
+                return <tr key={tf}>
+                  <td className="py-1.5 pr-3 font-mono font-semibold text-ink">{tf}</td>
+                  <td className="py-1.5 pr-3 font-mono text-muted">{cov.firstDate ?? '—'}</td>
+                  <td className="py-1.5 pr-3 font-mono text-muted">{cov.lastDate ?? '—'}</td>
+                  <td className="py-1.5 pr-3 text-right font-mono text-ink">{cov.barCount.toLocaleString()}</td>
+                  <td className="py-1.5">
+                    {cov.issue ? (
+                      <div className="text-amber">
+                        <p className="font-semibold">{cov.issue}</p>
+                        {cov.fix && <p className="mt-0.5 text-[11px] text-amber/90">Fix: {cov.fix}</p>}
+                      </div>
+                    ) : (
+                      <span className="font-semibold text-mint">OK ({cov.spanDays} days)</span>
+                    )}
+                  </td>
+                </tr>
+              })}
+            </tbody>
+          </table>
+        </div>
+      </div>}
+
       {recommendedId ? (
         <div role="status" className="mt-4 rounded-xl border border-mint/30 bg-[#1a2d29] px-4 py-3 text-sm text-mint">
           <strong className="font-bold">Recommended:</strong> {result.strategies?.[recommendedId]?.strategyName ?? recommendedId} passed both the older 70% selection and newest 30% check.

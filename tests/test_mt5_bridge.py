@@ -1447,8 +1447,8 @@ class SharedSpreadRuleTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_bridge_version_bumped_to_2_6_0(self):
-        self.assertEqual(bridge["BRIDGE_VERSION"], "2.6.0")
+    def test_bridge_version_bumped_to_2_7_0(self):
+        self.assertEqual(bridge["BRIDGE_VERSION"], "2.7.0")
 
     def test_check_spread_allowed_helper_rules(self):
         fn = bridge["_check_spread_allowed"]
@@ -1700,6 +1700,8 @@ class BacktestEngineTests(unittest.TestCase):
             mt5, ORIGIN, allow_demo_trading=True,
             store_path=self.store, demo_state_path=self.demo_state, backtest_store_path=self.bt_store,
             news_provider=lambda now: {"updatedAt": now, "events": []},
+            history_retry_wait=0.0,
+            history_max_retries=2,
             now_fn=lambda: self.now,
         )
         started = call_mcp_tool(app, "start_market_backtest", {"login": self.LOGIN, "server": self.SERVER, "symbol": "EURUSDm"})
@@ -1876,6 +1878,165 @@ class StrategyLibraryTests(unittest.TestCase):
         mt5.positions = [Row(ticket=99, symbol="EURUSDm", type=0, volume=0.01, magic=bridge["BOT_MAGIC"])]
         refused = call_mcp_tool(app, "set_demo_strategy", {"login": self.LOGIN, "server": self.SERVER, "strategy_id": "range_reversion"})
         self.assertEqual(refused["status"], "position_open")
+
+
+class HistoryCollectionTests(unittest.TestCase):
+    LOGIN = "12345678"
+    SERVER = "Exness-MT5Trial"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = Path(self.tmp.name) / "paired.json"
+        self.demo_state = Path(self.tmp.name) / "demo.json"
+        self.bt_store = Path(self.tmp.name) / "backtests.json"
+        self.now = 1767268800.0
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_slow_background_download_retries_until_stable_and_dedups(self):
+        import threading as _threading
+        import time as _time
+        from datetime import datetime, timedelta, timezone
+
+        calls = {}
+        end_dt = datetime.fromtimestamp(self.now, tz=timezone.utc)
+        start_dt = end_dt - timedelta(days=90)
+
+        class SlowMt5:
+            def copy_rates_range(self, _sym, _tf, ws, we):
+                key = (int(ws.timestamp()), int(we.timestamp()))
+                calls[key] = calls.get(key, 0) + 1
+                n = calls[key]
+                base = int(ws.timestamp())
+                # First call returns empty, second returns 2 bars, third+ returns 4 bars (stable).
+                if n == 1:
+                    return []
+                count = 2 if n == 2 else 4
+                return [
+                    {"time": base + i * 3600, "open": 1.1, "high": 1.101, "low": 1.099, "close": 1.1, "spread": 8}
+                    for i in range(count)
+                ]
+
+        bars = bridge["_fetch_timeframe_history"](
+            SlowMt5(),
+            _threading.Lock(),
+            symbol="EURUSDm",
+            timeframe=16385,
+            start_dt=start_dt,
+            end_dt=end_dt,
+            chunk_days=90,
+            default_spread=8,
+            include_spread=True,
+            cancel_event=_threading.Event(),
+            deadline=_time.monotonic() + 5.0,
+            retry_wait=0.01,
+            max_retries=5,
+        )
+        self.assertEqual(len(bars), 4)
+        # Retries stopped once the count stabilized at 4 (call 4 matched call 3).
+        self.assertEqual(list(calls.values())[0], 4)
+
+    def test_diagnoses_maxbars_too_low_and_disconnected_and_short_broker_history(self):
+        diag = bridge["_diagnose_history_issue"]
+        issue_disc, fix_disc = diag(
+            timeframe="M15", bar_count=0, min_required=2000, span_days=0,
+            terminal_connected=False, max_bars=100000,
+        )
+        self.assertIn("disconnected", issue_disc.lower())
+        self.assertIn("MetaTrader 5", fix_disc)
+
+        issue_mb, fix_mb = diag(
+            timeframe="M15", bar_count=500, min_required=2000, span_days=50,
+            terminal_connected=True, max_bars=5000,
+        )
+        self.assertIn("Max bars in chart", issue_mb)
+        self.assertIn("Tools", fix_mb)
+
+        issue_short, fix_short = diag(
+            timeframe="H1", bar_count=400, min_required=1000, span_days=20,
+            terminal_connected=True, max_bars=200000,
+        )
+        self.assertIn("Broker history too short", issue_short)
+        self.assertTrue(len(fix_short) > 10)
+
+    def test_cancel_stops_background_history_fetch_cleanly(self):
+        import threading as _threading
+        import time as _time
+        from datetime import datetime, timedelta, timezone
+
+        cancel_ev = _threading.Event()
+        end_dt = datetime.fromtimestamp(self.now, tz=timezone.utc)
+        start_dt = end_dt - timedelta(days=365)
+        seen = {"count": 0}
+
+        class HangingMt5:
+            def copy_rates_range(self, *_args):
+                seen["count"] += 1
+                if seen["count"] >= 2:
+                    cancel_ev.set()
+                return []
+
+        bars = bridge["_fetch_timeframe_history"](
+            HangingMt5(),
+            _threading.Lock(),
+            symbol="EURUSDm",
+            timeframe=15,
+            start_dt=start_dt,
+            end_dt=end_dt,
+            chunk_days=90,
+            default_spread=8,
+            include_spread=True,
+            cancel_event=cancel_ev,
+            deadline=_time.monotonic() + 10.0,
+            retry_wait=0.05,
+            max_retries=10,
+        )
+        self.assertEqual(bars, [])
+        self.assertLessEqual(seen["count"], 3)
+
+    def test_backtest_records_data_coverage_and_selects_market_watch(self):
+        import time as _time
+
+        mt5 = FakeMt5(equity=10000.0)
+        selected = []
+        mt5.symbol_select = lambda sym, flag: (selected.append((sym, flag)), True)[1]
+        mt5.terminal_info = lambda: Row(connected=True, trade_allowed=True, maxbars=5000)
+        mt5.copy_rates_range = lambda *_args: [
+            {"time": int(self.now) - 3600 * (30 - i), "open": 1.1, "high": 1.101, "low": 1.099, "close": 1.1, "spread": 8}
+            for i in range(30)
+        ]
+
+        app = bridge["create_bridge"](
+            mt5, ORIGIN, allow_demo_trading=True,
+            store_path=self.store, demo_state_path=self.demo_state, backtest_store_path=self.bt_store,
+            news_provider=lambda now: {"updatedAt": now, "events": []},
+            history_retry_wait=0.0,
+            history_max_retries=2,
+            now_fn=lambda: self.now,
+        )
+        # Speed up retries in test.
+        started = call_mcp_tool(app, "start_market_backtest", {"login": self.LOGIN, "server": self.SERVER, "symbol": "EURUSDm"})
+        self.assertEqual(started["status"], "started")
+
+        deadline = _time.time() + 10.0
+        snap = None
+        while _time.time() < deadline:
+            snap = call_mcp_tool(app, "get_backtest_status", {"login": self.LOGIN, "server": self.SERVER})
+            if snap["job"]["status"] != "running":
+                break
+            _time.sleep(0.05)
+
+        self.assertIsNotNone(snap)
+        self.assertEqual(snap["job"]["status"], "completed")
+        self.assertIn(("EURUSDm", True), selected)
+        res = snap["results"]["EURUSDm"]
+        self.assertIn("dataCoverage", res)
+        self.assertEqual(res["terminalMaxBars"], 5000)
+        self.assertIn("M15", res["dataCoverage"])
+        self.assertIn("H1", res["dataCoverage"])
+        self.assertIn("H4", res["dataCoverage"])
+        self.assertIn("Max bars in chart", res["dataCoverage"]["M15"]["issue"])
 
 
 if __name__ == "__main__":
