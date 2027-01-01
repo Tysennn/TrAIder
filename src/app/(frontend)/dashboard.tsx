@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react'
 import { signOut } from './auth-actions'
-import DemoTradingDesk from './demo-trading-desk'
+import DemoTradingDesk, { MarketRecommendationPanel, Mt5DealsSection, useDemoDeskData } from './demo-trading-desk'
 import KnowledgeBase from './knowledge-base'
 import StrategyChat from './strategy-chat'
 import { useWorkspaceTheme, type Theme } from './workspace-theme'
@@ -252,7 +252,7 @@ function GenericConnector() {
 
 function Sidebar({ view, setView, connected }: { view: View; setView: (view: View) => void; connected: boolean }) {
   const items = connected ? nav : nav.filter(({ name }) => name !== 'Markets')
-  return <aside className="min-w-0 lg:pt-10">
+  return <aside className="min-w-0 lg:sticky lg:top-5 lg:max-h-[calc(100dvh-2.5rem)] lg:self-start lg:overflow-y-auto lg:pt-6">
     <nav aria-label="Workspace" className="flex flex-wrap gap-2 lg:flex-col">
       {items.map(({ name, icon }) => <button key={name} type="button" aria-current={view === name ? 'page' : undefined} onClick={() => setView(name)} className={`flex min-h-11 items-center gap-2 rounded-lg border px-2.5 text-left text-sm font-semibold ${view === name ? 'border-[#d4c1f6] bg-[#eae0fc] text-[#392066]' : 'border-(--workspace-line) bg-(--workspace-surface) text-(--workspace-ink) hover:border-[#af96d8] hover:bg-(--workspace-hover)'}`}><Icon name={icon} size={17}/>{name}</button>)}
     </nav>
@@ -372,6 +372,7 @@ export default function HomePage({ displayName }: { displayName?: string }) {
   const main = useRef<HTMLElement>(null)
   const mt5 = useMt5Connection()
   const connected = mt5.connection.state === 'connected'
+  const desk = useDemoDeskData(connected, mt5.readDemoState, mt5.getMarketRecommendations)
   const view = !connected && selectedView === 'Markets' ? 'Trade' : selectedView
   const overview = useMt5Overview(connected && view === 'Trade', pair, period, mt5.readOverview)
   const mt5Market = overview?.data?.market
@@ -423,6 +424,12 @@ export default function HomePage({ displayName }: { displayName?: string }) {
     'MCP Connector': 'Verify your Exness account through MetaTrader 5 before showing it on your dashboard.',
   }
   const linkToLog = () => { setFilter('All'); changeView('Decision Log') }
+  const openRecommendations = () => {
+    setView('Markets')
+    window.setTimeout(() => {
+      document.getElementById('market-recommendations')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    }, 50)
+  }
   const selectMarket = (symbol?: string, unavailable = false) => <label className="relative inline-flex min-w-0 items-center">
     <select aria-label={unavailable ? 'Market (MCP Connector disconnected)' : 'Select market'} disabled={unavailable} value={unavailable ? '' : pair} className={`${secondary} min-w-24 max-w-full appearance-none pr-8 disabled:cursor-not-allowed disabled:hover:border-line disabled:hover:bg-[#3c3a37]`} onChange={(e) => { if (isPair(e.target.value)) choosePair(e.target.value) }}>
       {unavailable ? <option value="">{'\u00a0'}</option> : pairs.map((option) => <option key={option} value={option}>{option === pair && symbol ? symbol : option}</option>)}
@@ -436,7 +443,7 @@ export default function HomePage({ displayName }: { displayName?: string }) {
     `${new Intl.NumberFormat(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits }).format(value)} ${currency}`
 
   return <div data-workspace-theme={theme} className="min-h-screen border-t-2 border-workspace-violet bg-(--workspace-bg) font-sans text-(--workspace-ink)">
-    <div className="mx-auto max-w-[1480px] px-4 sm:px-8 xl:px-12">
+    <div className="mx-auto max-w-[1480px] px-4 sm:px-8 lg:pl-6 lg:pr-8 xl:pl-8 xl:pr-12">
       <header className="flex flex-wrap items-start justify-between gap-x-12 gap-y-3 py-4 sm:py-5">
         <div className="flex items-center gap-4">
           <span className="grid size-12 shrink-0 place-items-center rounded-xl border-2 border-current bg-(--workspace-surface)"><Icon name="logo" size={25}/></span>
@@ -463,7 +470,7 @@ export default function HomePage({ displayName }: { displayName?: string }) {
           <ProfileMenu displayName={displayName} account={account} connected={connected} openSetup={() => changeView('MCP Connector')} theme={theme} setTheme={setTheme} source={source} onSourceChange={chooseSource}/>
         </div>
       </header>
-      <div className="grid min-w-0 gap-5 lg:grid-cols-[145px_minmax(0,1fr)] lg:gap-5">
+      <div className="grid min-w-0 gap-5 lg:grid-cols-[152px_minmax(0,1fr)] lg:gap-8 xl:gap-10">
         <Sidebar view={view} setView={changeView} connected={connected}/>
         <main ref={main} tabIndex={-1} className="min-w-0 pb-8 outline-none [--color-canvas:#242220] [--color-panel:var(--color-terminal)] [--color-line:var(--color-terminal-line)] [--color-muted:var(--color-terminal-muted)]">
         {view === 'Trade' ? <h1 className="sr-only">Trade</h1> : <div className="mb-5 flex flex-wrap items-end justify-between gap-3">
@@ -503,8 +510,14 @@ export default function HomePage({ displayName }: { displayName?: string }) {
         </div>}
         {view === 'Knowledge Base' && <KnowledgeBase selectedPair={pair}/>}
         {view === 'Strategy Chat' && <StrategyChat selectedPair={pair} selectedPeriod={period}/>}
-        {view === 'Decision Log' && <DecisionLog rows={rows} filter={filter} setFilter={setFilter} full onExpand={linkToLog} loading={loading} error={error} now={now}/>}
-        {view === 'Markets' && <section className="grid gap-3 sm:grid-cols-2" aria-label="Available forex markets">{pairs.map((item) => <button key={item} aria-pressed={pair === item} onClick={() => { choosePair(item); changeView('Trade') }} className={`${panel} flex min-h-24 items-center justify-between gap-2 p-4 text-left hover:border-violet/70 ${pair === item ? 'border-violet/50' : ''}`}><span className="flex min-w-0 items-center gap-2.5"><PairFlags pair={item}/><span><span className="block font-display text-lg font-bold">{item}</span><span className="block text-sm text-muted">{markets[item].name}</span></span></span><span className="text-violet">{pair === item ? 'Selected' : <Icon name="arrow" size={16}/>}</span></button>)}</section>}
+        {view === 'Decision Log' && <div className="grid gap-4">
+          <DecisionLog rows={rows} filter={filter} setFilter={setFilter} full onExpand={linkToLog} loading={loading} error={error} now={now}/>
+          <Mt5DealsSection connected={connected} account={account} state={desk.state}/>
+        </div>}
+        {view === 'Markets' && <div className="grid gap-4">
+          <MarketRecommendationPanel connected={connected} account={account} desk={desk} setDemoSymbol={mt5.setDemoSymbol}/>
+          <section className="grid gap-3 sm:grid-cols-2" aria-label="Available forex markets">{pairs.map((item) => <button key={item} aria-pressed={pair === item} onClick={() => { choosePair(item); changeView('Trade') }} className={`${panel} flex min-h-24 items-center justify-between gap-2 p-4 text-left hover:border-violet/70 ${pair === item ? 'border-violet/50' : ''}`}><span className="flex min-w-0 items-center gap-2.5"><PairFlags pair={item}/><span><span className="block font-display text-lg font-bold">{item}</span><span className="block text-sm text-muted">{markets[item].name}</span></span></span><span className="text-violet">{pair === item ? 'Selected' : <Icon name="arrow" size={16}/>}</span></button>)}</section>
+        </div>}
         {view === 'MCP Connector' && <>
           <Mt5Setup {...mt5}/>
           <details className={`${panel} mt-4 p-4`}>
@@ -512,7 +525,7 @@ export default function HomePage({ displayName }: { displayName?: string }) {
             <GenericConnector/>
           </details>
         </>}
-        <div hidden={view !== 'Trade'}><DemoTradingDesk connected={connected} pair={pair} account={account} readDemoState={mt5.readDemoState} placeDemoOrder={mt5.placeDemoOrder} closeDemoPosition={mt5.closeDemoPosition} setDemoOrdersBlocked={mt5.setDemoOrdersBlocked} startDemoBot={mt5.startDemoBot} stopDemoBot={mt5.stopDemoBot} resetDrawdownHalt={mt5.resetDrawdownHalt} getMarketRecommendations={mt5.getMarketRecommendations} setDemoSymbol={mt5.setDemoSymbol}/></div>
+        <div hidden={view !== 'Trade'}><DemoTradingDesk connected={connected} pair={pair} account={account} desk={desk} placeDemoOrder={mt5.placeDemoOrder} closeDemoPosition={mt5.closeDemoPosition} setDemoOrdersBlocked={mt5.setDemoOrdersBlocked} startDemoBot={mt5.startDemoBot} stopDemoBot={mt5.stopDemoBot} resetDrawdownHalt={mt5.resetDrawdownHalt} openRecommendations={openRecommendations}/></div>
         </div>
         <footer className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-(--workspace-line) pt-3 text-sm text-(--workspace-muted)"><span className="inline-flex items-center gap-2"><Icon name="shield" size={16}/> Real accounts are read-only · Demo orders require --allow-demo-trading</span><span className="inline-flex items-center gap-2"><Icon name="clock" size={15}/> {now ? utcTime(now) : '—'} UTC</span></footer>
         </main>

@@ -7,9 +7,9 @@ type Side = 'Buy' | 'Sell'
 type PendingConfirm =
   | { kind: 'order'; side: Side }
   | { kind: 'close'; ticket: number; symbol: string; side: Side; volume: number }
-  | { kind: 'switch'; symbol: string; backtested: boolean }
   | null
 
+const forexSymbols = new Set(['EURUSDm', 'GBPUSDm', 'AUDUSDm', 'USDCADm', 'USDJPYm'])
 const card = 'rounded-xl border border-line bg-panel p-3.5 sm:p-4'
 const control = 'min-h-11 rounded-lg border border-line bg-[#3c3a37] px-3 text-sm font-semibold text-ink hover:bg-[#494642] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet disabled:cursor-not-allowed disabled:bg-canvas disabled:text-muted'
 const positive = 'min-h-11 rounded-lg border border-[#397760] bg-[#225b46] px-3 text-sm font-semibold text-white enabled:hover:bg-[#2c6b54] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet disabled:cursor-not-allowed disabled:bg-canvas disabled:text-muted'
@@ -46,43 +46,17 @@ function makeRequestId(): string {
   return `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
 }
 
-export default function DemoTradingDesk({
-  connected,
-  pair,
-  account,
-  readDemoState,
-  placeDemoOrder,
-  closeDemoPosition,
-  setDemoOrdersBlocked,
-  startDemoBot,
-  stopDemoBot,
-  resetDrawdownHalt,
-  getMarketRecommendations,
-  setDemoSymbol,
-}: {
-  connected: boolean
-  pair: string
-  account?: { mode: 'demo' | 'real'; equity?: Mt5Money; balance?: Mt5Money }
-  readDemoState: (signal: AbortSignal) => Promise<DemoTradingState>
-  placeDemoOrder: (side: Side, requestId: string) => Promise<DemoActionResult>
-  closeDemoPosition: (ticket: number, requestId: string) => Promise<DemoActionResult>
-  setDemoOrdersBlocked: (blocked: boolean) => Promise<DemoActionResult>
-  startDemoBot: () => Promise<DemoActionResult>
-  stopDemoBot: () => Promise<DemoActionResult>
-  resetDrawdownHalt: () => Promise<DemoActionResult>
-  getMarketRecommendations: (signal?: AbortSignal) => Promise<MarketRecommendations>
-  setDemoSymbol: (symbol: string) => Promise<DemoActionResult>
-}) {
+export function useDemoDeskData(
+  connected: boolean,
+  readDemoState: (signal: AbortSignal) => Promise<DemoTradingState>,
+  getMarketRecommendations: (signal?: AbortSignal) => Promise<MarketRecommendations>,
+) {
   const [state, setState] = useState<DemoTradingState | null>(null)
   const [recs, setRecs] = useState<MarketRecommendations | null>(null)
   const [recsLoading, setRecsLoading] = useState(false)
   const [recsError, setRecsError] = useState('')
   const [updating, setUpdating] = useState(false)
   const [staleError, setStaleError] = useState('')
-  const [notice, setNotice] = useState('Connect and verify an MT5 Demo account to view live positions and bridge bot controls.')
-  const [busyAction, setBusyAction] = useState(false)
-  const [confirming, setConfirming] = useState<PendingConfirm>(null)
-  const [nowMs, setNowMs] = useState(0)
 
   const refresh = useCallback(async (signal: AbortSignal) => {
     setUpdating(true)
@@ -100,12 +74,6 @@ export default function DemoTradingDesk({
       if (!signal.aborted) setUpdating(false)
     }
   }, [readDemoState])
-
-  useEffect(() => {
-    setNowMs(Date.now())
-    const timer = window.setInterval(() => setNowMs(Date.now()), 1000)
-    return () => window.clearInterval(timer)
-  }, [])
 
   const refreshRecs = useCallback(async (signal?: AbortSignal) => {
     setRecsLoading(true)
@@ -126,12 +94,12 @@ export default function DemoTradingDesk({
 
   useEffect(() => {
     if (!connected) {
-      setConfirming(null)
       setState(null)
       setRecs(null)
       setRecsError('')
       setStaleError('')
       setUpdating(false)
+      setRecsLoading(false)
       return
     }
     const controller = new AbortController()
@@ -149,6 +117,191 @@ export default function DemoTradingDesk({
       clearTimeout(timer)
     }
   }, [connected, refresh, refreshRecs])
+
+  return { state, recs, recsLoading, recsError, updating, staleError, refresh, refreshRecs }
+}
+
+export type DemoDeskData = ReturnType<typeof useDemoDeskData>
+
+export function MarketRecommendationPanel({
+  connected,
+  account,
+  desk,
+  setDemoSymbol,
+}: {
+  connected: boolean
+  account?: { mode: 'demo' | 'real'; equity?: Mt5Money; balance?: Mt5Money }
+  desk: DemoDeskData
+  setDemoSymbol: (symbol: string) => Promise<DemoActionResult>
+}) {
+  const { state, recs, recsLoading, recsError, refresh, refreshRecs } = desk
+  const [busySwitch, setBusySwitch] = useState(false)
+  const [notice, setNotice] = useState('')
+  const [confirmSwitch, setConfirmSwitch] = useState<{ symbol: string; backtested: boolean } | null>(null)
+  const isDemo = (state?.mode ?? account?.mode) === 'demo'
+  const botRunning = Boolean(connected && state?.bot.running)
+  const botOpenCount = state?.botOpenPositions ?? 0
+  const currency = state?.earnings.currency ?? account?.equity?.currency ?? 'USD'
+
+  async function executeSwitchSymbol(symbol: string) {
+    setConfirmSwitch(null)
+    setBusySwitch(true)
+    try {
+      const res = await setDemoSymbol(symbol)
+      setNotice(res.message || (res.status === 'ok' ? `Switched active market to ${symbol}.` : `Unable to switch market (${res.status}).`))
+      await Promise.all([refresh(AbortSignal.timeout(10000)), refreshRecs(AbortSignal.timeout(15000))])
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : 'Market switch failed.')
+    } finally {
+      setBusySwitch(false)
+    }
+  }
+
+  return <section id="market-recommendations" className={`${card} scroll-mt-6`} aria-labelledby="demo-recs-title">
+    <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+      <div>
+        <h2 id="demo-recs-title" className="text-base font-semibold">Market recommendation</h2>
+        <p className="text-xs text-muted">Read-only scan ranked by lowest spread % of 1.5 × H1 ATR stop (max 10%, within 1% equity risk, no news block).</p>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        {connected && recs && <span className={`rounded-md border px-2 py-0.5 text-xs font-bold ${recs.recommended.length ? 'border-mint/25 bg-[#1a2d29] text-mint' : 'border-amber/30 bg-[#32281f] text-amber'}`}>{recs.summary}</span>}
+        <button type="button" className={`${control} min-h-9 px-3 text-xs`} disabled={!connected || recsLoading} onClick={() => void refreshRecs()}>{recsLoading ? 'Scanning…' : 'Refresh scan'}</button>
+      </div>
+    </div>
+    {recsError && <p role="alert" className="mb-2 rounded-lg border border-amber/30 bg-[#32281f] px-3 py-2 text-xs text-amber">{recsError}</p>}
+    {notice && <p role="status" className="mb-2 rounded-lg border border-line bg-[#241d34] px-3 py-2 text-xs text-ink">{notice}</p>}
+    {confirmSwitch && <div role="alertdialog" aria-label="Confirm market switch" className="mb-3 rounded-lg border border-violet/40 bg-[#241d34] p-3.5">
+      <p className="text-sm font-semibold text-ink">
+        Switch the active market to {confirmSwitch.symbol}?{confirmSwitch.backtested ? ' The bot stays stopped.' : ' This symbol is Not backtested, so the bot cannot start on it (manual demo orders stay allowed within limits).'}
+      </p>
+      <div className="mt-3 flex flex-wrap gap-2">
+        <button type="button" className={control} disabled={busySwitch} onClick={() => void executeSwitchSymbol(confirmSwitch.symbol)}>{busySwitch ? 'Switching…' : `Use ${confirmSwitch.symbol}`}</button>
+        <button type="button" className={control} disabled={busySwitch} onClick={() => setConfirmSwitch(null)}>Cancel</button>
+      </div>
+    </div>}
+    <div className="overflow-x-auto focus-visible:outline-2 focus-visible:outline-violet" tabIndex={0} role="region" aria-label="Market recommendation table">
+      <table className="w-full min-w-[44rem] text-left text-sm tabular-nums">
+        <thead className="border-b border-line text-muted">
+          <tr>{['Symbol', 'Status', 'Spread / stop', 'Min lot risk', 'News', 'Action'].map((heading) => <th key={heading} scope="col" className="py-2 pr-3 font-medium last:pr-0 last:text-right">{heading}</th>)}</tr>
+        </thead>
+        <tbody>
+          {(!connected || !recs?.markets.length) && <tr><td colSpan={6} className="py-3 text-muted">{connected ? (recsLoading ? 'Scanning offered MT5 markets…' : 'No supported markets found from broker.') : 'Connect MT5 to scan markets.'}</td></tr>}
+          {connected && recs?.markets.map((m) => {
+            const canSwitch = isDemo && !botRunning && botOpenCount === 0 && !m.active && !busySwitch
+            return <tr key={m.symbol} className="border-b border-line last:border-0">
+              <td className="py-2 pr-3 font-semibold whitespace-nowrap">
+                {m.symbol}
+                {m.active && <span className="ml-1.5 rounded bg-[#1a2d29] px-1.5 py-0.5 text-[10px] font-bold text-mint">ACTIVE</span>}
+                {!m.backtested && <span className="ml-1.5 rounded bg-[#32281f] px-1.5 py-0.5 text-[10px] font-bold text-amber">Not backtested</span>}
+              </td>
+              <td className="py-2 pr-3 text-xs">
+                {m.qualifies
+                  ? <span className="font-semibold text-mint">Qualified</span>
+                  : <span className="text-muted">{m.reasons.join(' ')}</span>}
+              </td>
+              <td className="py-2 pr-3 font-mono text-xs">{m.spreadPctOfStop !== null ? `${m.spreadPctOfStop.toFixed(2)}% (${m.spreadPoints} pts)` : '—'}</td>
+              <td className={`py-2 pr-3 font-mono text-xs ${m.withinRisk ? 'text-ink' : 'text-rose'}`}>{m.minLotRisk !== null ? `${m.minLotRisk.toFixed(2)} / ${m.maxRisk.toFixed(2)} ${currency}` : '—'}</td>
+              <td className={`py-2 pr-3 text-xs ${m.newsAllowed ? 'text-mint' : 'text-amber'}`}>{m.newsAllowed ? 'Clear' : 'Blocked'}</td>
+              <td className="py-2 text-right whitespace-nowrap">
+                {m.active
+                  ? <span className="text-xs text-muted">In use</span>
+                  : <button type="button" className={`${control} min-h-9 px-2.5 text-xs`} disabled={!canSwitch} title={botRunning ? 'Stop the bot before switching' : botOpenCount > 0 ? 'Close open bot position before switching' : undefined} onClick={() => setConfirmSwitch({ symbol: m.symbol, backtested: m.backtested })}>Use this market</button>}
+              </td>
+            </tr>
+          })}
+        </tbody>
+      </table>
+    </div>
+    {connected && recs && recs.skippedUnoffered.length > 0 && <p className="mt-2 text-xs text-muted">Skipped (not offered by broker): {recs.skippedUnoffered.join(', ')}</p>}
+  </section>
+}
+
+export function Mt5DealsSection({
+  connected,
+  account,
+  state,
+}: {
+  connected: boolean
+  account?: { mode: 'demo' | 'real'; equity?: Mt5Money; balance?: Mt5Money }
+  state: DemoTradingState | null
+}) {
+  const currency = state?.earnings.currency ?? account?.equity?.currency ?? 'USD'
+  const digits = state?.earnings.digits ?? account?.equity?.digits ?? 2
+  const rows = connected ? (state?.decisionLog ?? []) : []
+
+  return <section className={card} aria-labelledby="mt5-deals-title">
+    <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+      <div>
+        <h2 id="mt5-deals-title" className="text-base font-semibold">MT5 deals <span className="ml-1 text-muted">({rows.length})</span></h2>
+        <p className="text-xs text-muted">Real deal history read directly from MetaTrader 5, separate from simulated and shared decisions.</p>
+      </div>
+      <span className="rounded-md border border-[#d4c1f6] bg-[#eae0fc] px-2 py-0.5 text-xs font-bold text-[#392066]">MT5 DEALS</span>
+    </div>
+    <div className="max-h-72 min-h-[6rem] overflow-auto focus-visible:outline-2 focus-visible:outline-violet" tabIndex={0} role="region" aria-label="MT5 deals table">
+      <table className="w-full min-w-[34rem] text-left text-sm tabular-nums">
+        <thead className="sticky top-0 border-b border-line bg-panel text-muted">
+          <tr>{['Time (UTC)', 'Event', 'Symbol', 'Side', 'Price', 'Result'].map((heading) => <th key={heading} scope="col" className="py-2 pr-3 font-medium last:pr-0 last:text-right">{heading}</th>)}</tr>
+        </thead>
+        <tbody>
+          {!rows.length && <tr><td colSpan={6} className="py-3 text-muted">{connected ? 'No MT5 trade deals found yet.' : 'Connect MT5 to view deal history.'}</td></tr>}
+          {rows.map((entry) => {
+            const pnl = entry.profit
+            const resultClass = pnl === null ? 'text-muted' : pnl < 0 ? 'text-rose' : pnl > 0 ? 'text-mint' : 'text-ink'
+            return <tr key={entry.ticket} className="border-b border-line last:border-0">
+              <td className="py-2 pr-3 font-mono text-muted">{formatLogTime(entry.time)}</td>
+              <td className="py-2 pr-3">{entry.event}</td>
+              <td className="py-2 pr-3">{entry.symbol}</td>
+              <td className="py-2 pr-3">{entry.side}</td>
+              <td className="py-2 pr-3 font-mono">{entry.price.toFixed(5)}</td>
+              <td className={`py-2 text-right font-semibold ${resultClass}`}>{pnl === null ? `${entry.volume.toFixed(2)} lot` : formatSignedMoney(pnl, currency, digits)}</td>
+            </tr>
+          })}
+        </tbody>
+      </table>
+    </div>
+  </section>
+}
+
+export default function DemoTradingDesk({
+  connected,
+  pair,
+  account,
+  desk,
+  placeDemoOrder,
+  closeDemoPosition,
+  setDemoOrdersBlocked,
+  startDemoBot,
+  stopDemoBot,
+  resetDrawdownHalt,
+  openRecommendations,
+}: {
+  connected: boolean
+  pair: string
+  account?: { mode: 'demo' | 'real'; equity?: Mt5Money; balance?: Mt5Money }
+  desk: DemoDeskData
+  placeDemoOrder: (side: Side, requestId: string) => Promise<DemoActionResult>
+  closeDemoPosition: (ticket: number, requestId: string) => Promise<DemoActionResult>
+  setDemoOrdersBlocked: (blocked: boolean) => Promise<DemoActionResult>
+  startDemoBot: () => Promise<DemoActionResult>
+  stopDemoBot: () => Promise<DemoActionResult>
+  resetDrawdownHalt: () => Promise<DemoActionResult>
+  openRecommendations: () => void
+}) {
+  const { state, recs, recsLoading, updating, staleError, refresh } = desk
+  const [notice, setNotice] = useState('Connect and verify an MT5 Demo account to view live positions and bridge bot controls.')
+  const [busyAction, setBusyAction] = useState(false)
+  const [confirming, setConfirming] = useState<PendingConfirm>(null)
+  const [nowMs, setNowMs] = useState(0)
+
+  useEffect(() => {
+    setNowMs(Date.now())
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [])
+
+  useEffect(() => {
+    if (!connected) setConfirming(null)
+  }, [connected])
 
   const isDemo = (state?.mode ?? account?.mode) === 'demo'
   const tradingEnabled = Boolean(connected && isDemo && state?.tradingEnabled)
@@ -209,20 +362,6 @@ export default function DemoTradingDesk({
       await refresh(AbortSignal.timeout(10000))
     } catch (error) {
       setNotice(error instanceof Error ? error.message : 'Failed to stop bot.')
-    } finally {
-      setBusyAction(false)
-    }
-  }
-
-  async function executeSwitchSymbol(symbol: string) {
-    setConfirming(null)
-    setBusyAction(true)
-    try {
-      const res = await setDemoSymbol(symbol)
-      setNotice(res.message || (res.status === 'ok' ? `Switched active market to ${symbol}.` : `Unable to switch market (${res.status}).`))
-      await Promise.all([refresh(AbortSignal.timeout(10000)), refreshRecs(AbortSignal.timeout(15000))])
-    } catch (error) {
-      setNotice(error instanceof Error ? error.message : 'Market switch failed.')
     } finally {
       setBusyAction(false)
     }
@@ -304,6 +443,21 @@ export default function DemoTradingDesk({
   const nextCountdown = connected && botRunning && nowMs ? formatCountdown(state?.bot.nextCandleTime, nowMs) : '—'
   const activityLog = connected ? (state?.bot.activityLog ?? []) : []
 
+  // Market-not-active notice derived strictly from bridge scan data (never while loading).
+  const activeMarketStatus = connected && !recsLoading && state && recs
+    ? recs.markets.find((m) => m.symbol === state.symbol) ?? null
+    : null
+  const inactiveReasons: string[] = []
+  if (activeMarketStatus) {
+    if (!activeMarketStatus.open) inactiveReasons.push('market is closed')
+    if (!activeMarketStatus.quoteFresh) inactiveReasons.push('quote is stale or unavailable')
+    if (!activeMarketStatus.h1Fresh) inactiveReasons.push('H1 candles are stale')
+    if (!activeMarketStatus.h4Fresh) inactiveReasons.push('H4 candles are stale')
+  }
+  const offeredForex = recs?.markets.filter((m) => forexSymbols.has(m.symbol)) ?? []
+  const allForexClosed = Boolean(offeredForex.length > 0 && offeredForex.every((m) => !m.open))
+  const noneQualify = Boolean(recs && recs.recommended.length === 0)
+
   return <section aria-labelledby="demo-desk-title" className="mt-5 grid gap-3">
     <header className="flex flex-wrap items-center justify-between gap-2 text-(--workspace-ink)">
       <div>
@@ -321,6 +475,16 @@ export default function DemoTradingDesk({
     {connected && haltedByDrawdown && <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose/40 bg-[#33222d] p-3 text-sm text-rose">
       <span>10% peak drawdown halt is active ({peakDrawdownPct.toFixed(2)}% from peak). Bot stopped and new orders blocked until manually reset.</span>
       <button type="button" className={control} disabled={busyAction} onClick={() => void handleResetDrawdownHalt()}>Reset drawdown halt</button>
+    </div>}
+    {inactiveReasons.length > 0 && activeMarketStatus && <div role="status" className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber/30 bg-[#32281f] p-3 text-sm text-amber">
+      <div className="min-w-0">
+        <p className="font-semibold">{activeMarketStatus.symbol} is not active: {inactiveReasons.join(', ')}.</p>
+        <p className="mt-0.5 text-xs text-amber/90">
+          {allForexClosed && 'All forex pairs are closed. '}
+          {noneQualify ? 'Do not trade now.' : `Next qualified market available: ${recs?.recommended[0]?.symbol}.`}
+        </p>
+      </div>
+      <button type="button" className={control} onClick={openRecommendations}>See recommended markets</button>
     </div>}
     {connected && state?.bot.lastError && <p role="alert" className="rounded-lg border border-amber/30 bg-[#32281f] p-3 text-sm text-amber">{state.bot.lastError}</p>}
     {connected && staleError && <p role="alert" className="rounded-lg border border-amber/30 bg-[#32281f] p-3 text-sm text-amber">{staleError}</p>}
@@ -378,22 +542,16 @@ export default function DemoTradingDesk({
         <p className="text-sm font-semibold text-ink">
           {confirming.kind === 'order'
             ? `Place a real MT5 DEMO ${confirming.side} order on ${state?.symbol ?? 'EURUSDm'} (${calcLot.toFixed(2)} lot, est. risk ${moneyAtRisk.toFixed(2)} ${currency}) with ATR stop-loss and 2R take-profit?`
-            : confirming.kind === 'switch'
-              ? `Switch the active market to ${confirming.symbol}?${confirming.backtested ? ' The bot stays stopped.' : ' This symbol is Not backtested, so the bot cannot start on it (manual demo orders stay allowed within limits).'}`
-              : `Close MT5 DEMO position #${confirming.ticket} (${confirming.symbol} ${confirming.side} ${confirming.volume.toFixed(2)} lot)?`}
+            : `Close MT5 DEMO position #${confirming.ticket} (${confirming.symbol} ${confirming.side} ${confirming.volume.toFixed(2)} lot)?`}
         </p>
         <div className="mt-3 flex flex-wrap gap-2">
           <button
             type="button"
-            className={confirming.kind === 'order' && confirming.side === 'Buy' ? positive : confirming.kind === 'switch' ? control : danger}
+            className={confirming.kind === 'order' && confirming.side === 'Buy' ? positive : danger}
             disabled={busyAction}
-            onClick={() => confirming.kind === 'order'
-              ? void executeOrder(confirming.side)
-              : confirming.kind === 'switch'
-                ? void executeSwitchSymbol(confirming.symbol)
-                : void executeClose(confirming.ticket)}
+            onClick={() => confirming.kind === 'order' ? void executeOrder(confirming.side) : void executeClose(confirming.ticket)}
           >
-            {busyAction ? 'Sending…' : confirming.kind === 'order' ? `Confirm ${confirming.side}` : confirming.kind === 'switch' ? `Use ${confirming.symbol}` : 'Confirm Close'}
+            {busyAction ? 'Sending…' : confirming.kind === 'order' ? `Confirm ${confirming.side}` : 'Confirm Close'}
           </button>
           <button type="button" className={control} disabled={busyAction} onClick={() => setConfirming(null)}>Cancel</button>
         </div>
@@ -401,54 +559,6 @@ export default function DemoTradingDesk({
 
       <p role="status" className="border-t border-line pt-2.5 text-sm text-muted">{connected ? notice : 'Connect and verify your MT5 Demo account in MCP Connector to enable live demo controls.'}</p>
     </div>
-
-    <section className={card} aria-labelledby="demo-recs-title">
-      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h3 id="demo-recs-title" className="text-sm font-semibold">Market recommendation</h3>
-          <p className="text-xs text-muted">Read-only scan ranked by lowest spread % of 1.5 × H1 ATR stop (max 10%, within 1% equity risk, no news block).</p>
-        </div>
-        <div className="flex items-center gap-2">
-          {connected && recs && <span className={`rounded-md border px-2 py-0.5 text-xs font-bold ${recs.recommended.length ? 'border-mint/25 bg-[#1a2d29] text-mint' : 'border-amber/30 bg-[#32281f] text-amber'}`}>{recs.summary}</span>}
-          <button type="button" className={`${control} min-h-9 px-3 text-xs`} disabled={!connected || recsLoading} onClick={() => void refreshRecs()}>{recsLoading ? 'Scanning…' : 'Refresh scan'}</button>
-        </div>
-      </div>
-      {recsError && <p role="alert" className="mb-2 rounded-lg border border-amber/30 bg-[#32281f] px-3 py-2 text-xs text-amber">{recsError}</p>}
-      <div className="overflow-x-auto focus-visible:outline-2 focus-visible:outline-violet" tabIndex={0} role="region" aria-label="Market recommendation table">
-        <table className="w-full min-w-[44rem] text-left text-sm tabular-nums">
-          <thead className="border-b border-line text-muted">
-            <tr>{['Symbol', 'Status', 'Spread / stop', 'Min lot risk', 'News', 'Action'].map((heading) => <th key={heading} scope="col" className="py-2 pr-3 font-medium last:pr-0 last:text-right">{heading}</th>)}</tr>
-          </thead>
-          <tbody>
-            {(!connected || !recs?.markets.length) && <tr><td colSpan={6} className="py-3 text-muted">{connected ? (recsLoading ? 'Scanning offered MT5 markets…' : 'No supported markets found from broker.') : 'Connect MT5 to scan markets.'}</td></tr>}
-            {connected && recs?.markets.map((m) => {
-              const canSwitch = isDemo && !botRunning && botOpenCount === 0 && !m.active && !busyAction
-              return <tr key={m.symbol} className="border-b border-line last:border-0">
-                <td className="py-2 pr-3 font-semibold whitespace-nowrap">
-                  {m.symbol}
-                  {m.active && <span className="ml-1.5 rounded bg-[#1a2d29] px-1.5 py-0.5 text-[10px] font-bold text-mint">ACTIVE</span>}
-                  {!m.backtested && <span className="ml-1.5 rounded bg-[#32281f] px-1.5 py-0.5 text-[10px] font-bold text-amber">Not backtested</span>}
-                </td>
-                <td className="py-2 pr-3 text-xs">
-                  {m.qualifies
-                    ? <span className="font-semibold text-mint">Qualified</span>
-                    : <span className="text-muted">{m.reasons.join(' ')}</span>}
-                </td>
-                <td className="py-2 pr-3 font-mono text-xs">{m.spreadPctOfStop !== null ? `${m.spreadPctOfStop.toFixed(2)}% (${m.spreadPoints} pts)` : '—'}</td>
-                <td className={`py-2 pr-3 font-mono text-xs ${m.withinRisk ? 'text-ink' : 'text-rose'}`}>{m.minLotRisk !== null ? `${m.minLotRisk.toFixed(2)} / ${m.maxRisk.toFixed(2)} ${currency}` : '—'}</td>
-                <td className={`py-2 pr-3 text-xs ${m.newsAllowed ? 'text-mint' : 'text-amber'}`}>{m.newsAllowed ? 'Clear' : 'Blocked'}</td>
-                <td className="py-2 text-right whitespace-nowrap">
-                  {m.active
-                    ? <span className="text-xs text-muted">In use</span>
-                    : <button type="button" className={`${control} min-h-9 px-2.5 text-xs`} disabled={!canSwitch} title={botRunning ? 'Stop the bot before switching' : botOpenCount > 0 ? 'Close open bot position before switching' : undefined} onClick={() => setConfirming({ kind: 'switch', symbol: m.symbol, backtested: m.backtested })}>Use this market</button>}
-                </td>
-              </tr>
-            })}
-          </tbody>
-        </table>
-      </div>
-      {connected && recs && recs.skippedUnoffered.length > 0 && <p className="mt-2 text-xs text-muted">Skipped (not offered by broker): {recs.skippedUnoffered.join(', ')}</p>}
-    </section>
 
     <section className={card} aria-labelledby="demo-positions-title">
       <h3 id="demo-positions-title" className="mb-2 text-sm font-semibold">Open positions <span className="ml-1 text-muted">({connected ? (state?.positions.length ?? 0) : 0})</span></h3>
@@ -499,35 +609,6 @@ export default function DemoTradingDesk({
                 <td className="py-2 pr-3 font-mono text-muted">{formatLogTime(entry.time)}</td>
                 <td className={`py-2 pr-3 font-semibold whitespace-nowrap ${eventClass}`}>{entry.event}</td>
                 <td className="py-2 text-muted">{entry.reason}</td>
-              </tr>
-            })}
-          </tbody>
-        </table>
-      </div>
-    </section>
-
-    <section className={card} aria-labelledby="demo-log-title">
-      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-        <h3 id="demo-log-title" className="text-sm font-semibold">Decision log <span className="ml-1 text-muted">({connected ? (state?.decisionLog.length ?? 0) : 0})</span></h3>
-        <span className="rounded-md border border-[#d4c1f6] bg-[#eae0fc] px-2 py-0.5 text-xs font-bold text-[#392066]">MT5 DEALS</span>
-      </div>
-      <div className="max-h-64 min-h-[6rem] overflow-auto focus-visible:outline-2 focus-visible:outline-violet" tabIndex={0} role="region" aria-label="MT5 deal decision log">
-        <table className="w-full min-w-[34rem] text-left text-sm tabular-nums">
-          <thead className="sticky top-0 border-b border-line bg-panel text-muted">
-            <tr>{['Time (UTC)', 'Event', 'Symbol', 'Side', 'Price', 'Result'].map((heading) => <th key={heading} scope="col" className="py-2 pr-3 font-medium last:pr-0 last:text-right">{heading}</th>)}</tr>
-          </thead>
-          <tbody>
-            {(!connected || !state?.decisionLog.length) && <tr><td colSpan={6} className="py-3 text-muted">{connected ? 'No MT5 trade deals found yet.' : 'Connect MT5 to view deal history.'}</td></tr>}
-            {connected && state?.decisionLog.map((entry) => {
-              const pnl = entry.profit
-              const resultClass = pnl === null ? 'text-muted' : pnl < 0 ? 'text-rose' : pnl > 0 ? 'text-mint' : 'text-ink'
-              return <tr key={entry.ticket} className="border-b border-line last:border-0">
-                <td className="py-2 pr-3 font-mono text-muted">{formatLogTime(entry.time)}</td>
-                <td className="py-2 pr-3">{entry.event}</td>
-                <td className="py-2 pr-3">{entry.symbol}</td>
-                <td className="py-2 pr-3">{entry.side}</td>
-                <td className="py-2 pr-3 font-mono">{entry.price.toFixed(5)}</td>
-                <td className={`py-2 text-right font-semibold ${resultClass}`}>{pnl === null ? `${entry.volume.toFixed(2)} lot` : formatSignedMoney(pnl, currency, digits)}</td>
               </tr>
             })}
           </tbody>
