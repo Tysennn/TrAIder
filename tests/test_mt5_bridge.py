@@ -1447,8 +1447,8 @@ class SharedSpreadRuleTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_bridge_version_bumped_to_2_7_1(self):
-        self.assertEqual(bridge["BRIDGE_VERSION"], "2.7.1")
+    def test_bridge_version_bumped_to_2_8_0(self):
+        self.assertEqual(bridge["BRIDGE_VERSION"], "2.8.0")
 
     def test_check_spread_allowed_helper_rules(self):
         fn = bridge["_check_spread_allowed"]
@@ -2188,6 +2188,209 @@ class HistoryCollectionTests(unittest.TestCase):
 
         self.assertEqual(snap["job"]["status"], "failed")
         self.assertIn("changed", snap["job"]["error"].lower())
+
+
+class RobustnessAndQueueTests(unittest.TestCase):
+    LOGIN = "12345678"
+    SERVER = "Exness-MT5Trial"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = Path(self.tmp.name) / "paired.json"
+        self.demo_state = Path(self.tmp.name) / "demo.json"
+        self.bt_store = Path(self.tmp.name) / "backtests.json"
+        self.now = 1767268800.0
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_m1_intrabar_resolution_and_conservative_fallback(self):
+        fn = bridge["_resolve_intrabar_hit"]
+        parent = {"time": 1000, "low": 1.0900, "high": 1.1200}
+        # Without M1, both SL and TP hit inside parent -> conservatively assume SL first.
+        hit_no_m1 = fn("Buy", 1.0950, 1.1150, parent, 0.0, 0.0, None)
+        self.assertEqual(hit_no_m1[0], "SL")
+
+        # With M1 showing TP reached first (minute 1) before SL (minute 2) -> returns TP.
+        m1 = [
+            {"time": 1000, "low": 1.1000, "high": 1.1160},
+            {"time": 1060, "low": 1.0940, "high": 1.1020},
+        ]
+        hit_m1 = fn("Buy", 1.0950, 1.1150, parent, 0.0, 0.0, m1)
+        self.assertEqual(hit_m1[0], "TP")
+
+    def test_walk_forward_confidence_interval_and_verdicts(self):
+        ci_fn = bridge["_compute_confidence_interval_95"]
+        ci_pos = ci_fn([20.0, 22.0, 19.0, 21.0, 20.5, 19.5, 22.0, 21.0])
+        self.assertTrue(ci_pos["aboveZero"])
+        ci_noisy = ci_fn([50.0, -45.0, 10.0, -8.0, 12.0, -10.0])
+        self.assertFalse(ci_noisy["aboveZero"])
+
+        wf_fn = bridge["_compute_walk_forward"]
+        trades = [{"exitTime": 1000 + i * 1000, "pnl": 10.0 if i != 5 else -5.0} for i in range(12)]
+        wf = wf_fn(trades, num_periods=4)
+        self.assertTrue(wf["majorityProfitable"])
+
+        v_fn = bridge["_compute_strategy_verdict"]
+        # GOOD requires base pass + WF majority + stress net > 0 + CI low > 0.
+        v_good, _ = v_fn(
+            passed_base=True, not_enough_data=False,
+            older={"netAbs": 50.0}, newer={"netAbs": 40.0},
+            walk_forward=wf, stress_net=35.0, ci95=ci_pos,
+        )
+        self.assertEqual(v_good, "GOOD")
+
+        # Profitable but misses CI / stress -> WEAK (never GOOD).
+        v_weak, reasons = v_fn(
+            passed_base=True, not_enough_data=False,
+            older={"netAbs": 50.0}, newer={"netAbs": 40.0},
+            walk_forward=wf, stress_net=-5.0, ci95=ci_noisy,
+        )
+        self.assertEqual(v_weak, "WEAK")
+        self.assertTrue(len(reasons) >= 1)
+
+        # Negative total net -> FAILING.
+        v_fail, _ = v_fn(
+            passed_base=False, not_enough_data=False,
+            older={"netAbs": -30.0}, newer={"netAbs": -10.0},
+            walk_forward=wf, stress_net=-50.0, ci95=ci_noisy,
+        )
+        self.assertEqual(v_fail, "FAILING")
+
+        # Too few trades -> CAN'T JUDGE.
+        v_cant, _ = v_fn(
+            passed_base=False, not_enough_data=True,
+            older={"netAbs": 10.0}, newer={"netAbs": 5.0},
+            walk_forward=None, stress_net=None, ci95=None,
+        )
+        self.assertEqual(v_cant, "CAN'T JUDGE")
+
+    def test_research_equity_and_non_good_verdict_never_unlock_bot(self):
+        mt5 = FakeMt5(equity=100.0)
+        info = mt5.symbol_info("EURUSDm")
+        key = bridge["_account_key"](self.SERVER, self.LOGIN)
+
+        # 1) WEAK verdict stored in live accounts must NOT unlock the bot.
+        bridge["save_backtest_store"](self.bt_store, {
+            "accounts": {
+                key: {
+                    "EURUSDm": {
+                        "symbol": "EURUSDm",
+                        "strategies": {
+                            "trend_breakout": {
+                                "strategyId": "trend_breakout",
+                                "status": "FAILED",
+                                "verdict": "WEAK",
+                                "passed": False,
+                                "reasons": ["+50% costs negative"],
+                                "testedAt": int(self.now),
+                                "expiresAt": int(self.now) + bridge["BACKTEST_PASS_TTL_SECONDS"],
+                                "configHash": bridge["_backtest_config_hash"]("EURUSDm", info, "trend_breakout"),
+                            }
+                        },
+                    }
+                }
+            },
+            # 2) GOOD verdict inside researchAccounts must NEVER unlock the bot.
+            "researchAccounts": {
+                key: {
+                    "EURUSDm": {
+                        "symbol": "EURUSDm",
+                        "isResearch": True,
+                        "strategies": {
+                            "trend_breakout": {
+                                "strategyId": "trend_breakout",
+                                "status": "PASSED",
+                                "verdict": "GOOD",
+                                "passed": True,
+                                "isResearch": True,
+                                "reasons": [],
+                                "testedAt": int(self.now),
+                                "expiresAt": int(self.now) + bridge["BACKTEST_PASS_TTL_SECONDS"],
+                                "configHash": bridge["_backtest_config_hash"]("EURUSDm", info, "trend_breakout"),
+                            }
+                        },
+                    }
+                }
+            },
+        })
+        app = bridge["create_bridge"](
+            mt5, ORIGIN, allow_demo_trading=True,
+            store_path=self.store, demo_state_path=self.demo_state, backtest_store_path=self.bt_store,
+            news_provider=lambda now: {"updatedAt": now, "events": []},
+            now_fn=lambda: self.now,
+        )
+        res = call_mcp_tool(app, "start_demo_bot", {"login": self.LOGIN, "server": self.SERVER})
+        self.assertEqual(res["status"], "not_backtested")
+        self.assertIn("WEAK", res["message"])
+
+    def test_all_markets_queue_isolates_errors_and_persists_pause_across_restart(self):
+        import time as _time
+
+        class MultiMt5(FakeMt5):
+            def symbols_get(self):
+                return [Row(name="BADSYM"), Row(name="EURUSDm")]
+
+            def symbol_info(self, name):
+                if name == "BADSYM":
+                    return None
+                return super().symbol_info(name)
+
+            def copy_rates_range(self, _sym, _tf, ws, _we):
+                base = int(ws.timestamp())
+                return [
+                    {"time": base + i * 3600, "open": 1.1, "high": 1.101, "low": 1.099, "close": 1.1, "spread": 8}
+                    for i in range(5)
+                ]
+
+        mt5 = MultiMt5(equity=10000.0)
+        app = bridge["create_bridge"](
+            mt5, ORIGIN, allow_demo_trading=True,
+            store_path=self.store, demo_state_path=self.demo_state, backtest_store_path=self.bt_store,
+            news_provider=lambda now: {"updatedAt": now, "events": []},
+            history_retry_wait=0.0,
+            history_max_retries=1,
+            now_fn=lambda: self.now,
+        )
+        started = call_mcp_tool(app, "start_all_markets_backtest", {"login": self.LOGIN, "server": self.SERVER})
+        self.assertEqual(started["status"], "started")
+        self.assertEqual(started["total"], 2)
+
+        deadline = _time.time() + 10.0
+        snap = None
+        while _time.time() < deadline:
+            snap = call_mcp_tool(app, "get_backtest_status", {"login": self.LOGIN, "server": self.SERVER})
+            if snap["queue"]["status"] in ("completed", "canceled"):
+                break
+            _time.sleep(0.05)
+
+        self.assertEqual(snap["queue"]["status"], "completed")
+        # BADSYM failed without stopping EURUSDm.
+        self.assertEqual(snap["queue"]["errorCount"], 1)
+        self.assertIn("BADSYM", snap["queue"]["errors"])
+        self.assertIn("EURUSDm", snap["results"])
+        self.assertEqual(snap["summary"]["marketsTested"], 1)
+        self.assertIn("luck", snap["summary"]["warning"].lower())
+
+        # Restart recovery: a persisted "running" queue loads as "paused" with pending items intact.
+        q_path = self.bt_store.with_name("backtest-queue.json")
+        key = bridge["_account_key"](self.SERVER, self.LOGIN)
+        bridge["_atomic_write_json"](q_path, {
+            "status": "running", "accountKey": key, "total": 3,
+            "completed": ["EURUSDm"], "pending": ["GBPUSDm", "USDJPYm"],
+            "errors": {}, "researchEquity": None, "updatedAt": int(self.now),
+        })
+        app2 = bridge["create_bridge"](
+            mt5, ORIGIN, allow_demo_trading=True,
+            store_path=self.store, demo_state_path=self.demo_state, backtest_store_path=self.bt_store,
+            news_provider=lambda now: {"updatedAt": now, "events": []},
+            history_retry_wait=0.0,
+            history_max_retries=1,
+            now_fn=lambda: self.now,
+        )
+        snap2 = call_mcp_tool(app2, "get_backtest_status", {"login": self.LOGIN, "server": self.SERVER})
+        self.assertEqual(snap2["queue"]["status"], "paused")
+        self.assertEqual(snap2["queue"]["pendingCount"], 2)
 
 
 if __name__ == "__main__":

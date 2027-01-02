@@ -25,7 +25,7 @@ HOST = "127.0.0.1"
 PORT = 8765
 MCP_PATH = "/mcp"
 PAIR_PATH = "/pair"
-BRIDGE_VERSION = "2.7.1"
+BRIDGE_VERSION = "2.8.0"
 MAX_UPDATE_BODY_BYTES = 512 * 1024
 MAX_PAIR_BODY_BYTES = 256
 PAIR_TIMEOUT_SECONDS = 60.0
@@ -54,7 +54,7 @@ SYMBOL_CURRENCIES: dict[str, tuple[str, ...]] = {
     "XAUUSDm": ("XAU", "USD"),
     "BTCUSDm": ("BTC", "USD"),
 }
-BACKTEST_YEARS = 3.0
+BACKTEST_YEARS = 5.0
 BACKTEST_H4_WARMUP_DAYS = 120
 BACKTEST_H1_WARMUP_DAYS = 15
 BACKTEST_M15_WARMUP_DAYS = 3
@@ -68,6 +68,12 @@ BACKTEST_MIN_NEW_TRADES = 30
 BACKTEST_MIN_PROFIT_FACTOR = 1.2
 BACKTEST_MAX_DD_PCT = 10.0
 BACKTEST_MIN_H1_BARS = 1000
+BACKTEST_COST_STRESS_MULT = 1.5
+BACKTEST_WF_PERIODS = 4
+VERDICT_GOOD = "GOOD"
+VERDICT_WEAK = "WEAK"
+VERDICT_FAILING = "FAILING"
+VERDICT_CANT_JUDGE = "CAN'T JUDGE"
 MAX_SPREAD_PCT_OF_STOP = 10.0
 MAX_RECOMMENDATION_SYMBOLS = 20
 MARKETS_PAGE_SIZE = 50
@@ -272,6 +278,12 @@ def default_backtest_store_path() -> Path:
     local_app_data = os.environ.get("LOCALAPPDATA")
     base = Path(local_app_data) if local_app_data else Path.home() / "AppData" / "Local"
     return base / "TrAIder" / "backtests.json"
+
+
+def default_backtest_queue_path() -> Path:
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    base = Path(local_app_data) if local_app_data else Path.home() / "AppData" / "Local"
+    return base / "TrAIder" / "backtest-queue.json"
 
 
 def _atomic_write_json(path: Path, data: Any) -> None:
@@ -1602,11 +1614,17 @@ def _evaluate_saved_backtest(
     now: float,
     strategy_id: str = STRATEGY_TREND_BREAKOUT,
 ) -> tuple[bool, dict[str, Any] | None, str | None]:
-    """Return (valid_pass, annotated_entry, invalid_reason) for exact market + strategy."""
+    """Return (valid_pass, annotated_entry, invalid_reason) for exact market + strategy.
+
+    Only non-research runs with verdict == 'GOOD' (or legacy status == 'PASSED') unlock the bot.
+    """
     acct = store.get("accounts", {}).get(account_key)
     root = acct.get(symbol) if isinstance(acct, dict) else None
     if not isinstance(root, dict):
         return False, None, f"No backtest has been run for {symbol} ({STRATEGY_NAME_BY_ID.get(strategy_id, strategy_id)})."
+
+    if root.get("isResearch"):
+        return False, None, f"Only research-equity backtest exists for {symbol}. Run with live equity to unlock the bot."
 
     strategies = root.get("strategies")
     if isinstance(strategies, dict):
@@ -1614,10 +1632,12 @@ def _evaluate_saved_backtest(
         if not isinstance(entry, dict):
             return False, None, f"No backtest result found for {STRATEGY_NAME_BY_ID.get(strategy_id, strategy_id)} on {symbol}."
     else:
-        # Backward compatibility for legacy single-strategy saved records (trend_breakout only).
         if strategy_id != STRATEGY_TREND_BREAKOUT:
             return False, None, f"No backtest result found for {STRATEGY_NAME_BY_ID.get(strategy_id, strategy_id)} on {symbol}."
         entry = root
+
+    if entry.get("isResearch"):
+        return False, None, "Research-equity results cannot unlock the bot."
 
     annotated = dict(entry)
     tested_at = _safe_float(entry.get("testedAt"), 0.0)
@@ -1628,11 +1648,14 @@ def _evaluate_saved_backtest(
     annotated["expired"] = expired
     annotated["configChanged"] = hash_mismatch
 
-    if entry.get("status") != "PASSED" or not entry.get("passed"):
+    verdict = entry.get("verdict")
+    verdict_ok = (verdict == VERDICT_GOOD) if isinstance(verdict, str) else (entry.get("status") == "PASSED" and bool(entry.get("passed")))
+    if not verdict_ok or not entry.get("passed"):
+        label = verdict if isinstance(verdict, str) else entry.get("status", "FAILED")
         reasons = entry.get("reasons") or []
-        detail = "; ".join(str(r) for r in reasons[:2]) if reasons else entry.get("status", "FAILED")
+        detail = "; ".join(str(r) for r in reasons[:2]) if reasons else label
         annotated["validPass"] = False
-        return False, annotated, f"Backtest did not pass ({entry.get('status', 'FAILED')}: {detail})."
+        return False, annotated, f"Backtest verdict is {label} (only GOOD unlocks the bot): {detail}."
     if expired:
         annotated["validPass"] = False
         return False, annotated, "Backtest pass expired (older than 30 days). Run a new backtest."
@@ -1641,6 +1664,142 @@ def _evaluate_saved_backtest(
         return False, annotated, "Strategy, risk rules, or symbol costs changed since the last backtest. Run a new backtest."
     annotated["validPass"] = True
     return True, annotated, None
+
+
+def _bucket_m1_bars(m1_bars: list[dict[str, Any]] | None, parent_seconds: int) -> dict[int, list[dict[str, Any]]]:
+    """Group M1 candles by parent bar open timestamp (floored to parent_seconds)."""
+    buckets: dict[int, list[dict[str, Any]]] = {}
+    if not m1_bars or parent_seconds <= 0:
+        return buckets
+    for b in m1_bars:
+        ts = int(b["time"])
+        key = (ts // parent_seconds) * parent_seconds
+        buckets.setdefault(key, []).append(b)
+    for key in buckets:
+        buckets[key].sort(key=lambda x: int(x["time"]))
+    return buckets
+
+
+def _resolve_intrabar_hit(
+    side: str,
+    sl: float,
+    tp: float | None,
+    bar: dict[str, Any],
+    half_spread: float,
+    slip_price: float,
+    m1_slice: list[dict[str, Any]] | None,
+) -> tuple[str, float, int] | None:
+    """Return ('SL'|'TP', exit_price, exit_time) or None.
+
+    Uses M1 candles when available to determine which level was hit first.
+    When M1 is unavailable or both levels hit inside the same bar, assumes SL first.
+    """
+    candidates = m1_slice if m1_slice else (bar,)
+    for sub in candidates:
+        sub_time = int(sub["time"])
+        sub_low = float(sub["low"])
+        sub_high = float(sub["high"])
+        if side == "Buy":
+            if (sub_low - half_spread) <= sl:
+                return ("SL", sl - slip_price, sub_time)
+            if tp is not None and (sub_high - half_spread) >= tp:
+                return ("TP", tp, sub_time)
+        else:
+            if (sub_high + half_spread) >= sl:
+                return ("SL", sl + slip_price, sub_time)
+            if tp is not None and (sub_low + half_spread) <= tp:
+                return ("TP", tp, sub_time)
+    return None
+
+
+def _compute_confidence_interval_95(pnls: list[float]) -> dict[str, Any]:
+    """95% confidence interval for mean profit per trade (mean +/- 1.96 * SE)."""
+    n = len(pnls)
+    if n == 0:
+        return {"count": 0, "mean": 0.0, "std": 0.0, "low": 0.0, "high": 0.0, "aboveZero": False}
+    mean = sum(pnls) / n
+    if n < 2:
+        return {"count": n, "mean": round(mean, 2), "std": 0.0, "low": round(mean, 2), "high": round(mean, 2), "aboveZero": False}
+    var = sum((x - mean) ** 2 for x in pnls) / (n - 1)
+    std = math.sqrt(max(0.0, var))
+    margin = 1.96 * (std / math.sqrt(n))
+    low = mean - margin
+    high = mean + margin
+    return {
+        "count": n,
+        "mean": round(mean, 2),
+        "std": round(std, 2),
+        "low": round(low, 2),
+        "high": round(high, 2),
+        "aboveZero": low > 0.0,
+    }
+
+
+def _compute_walk_forward(trades: list[dict[str, Any]], num_periods: int = BACKTEST_WF_PERIODS) -> dict[str, Any]:
+    """Evaluate profitability across consecutive chronological periods."""
+    if not trades:
+        return {"periods": [], "profitablePeriods": 0, "activePeriods": 0, "totalPeriods": num_periods, "majorityProfitable": False}
+    sorted_trades = sorted(trades, key=lambda t: int(t.get("exitTime", 0)))
+    t_start = int(sorted_trades[0].get("exitTime", 0))
+    t_end = int(sorted_trades[-1].get("exitTime", 0))
+    span = max(1, t_end - t_start)
+    period_len = span / num_periods
+    buckets: list[list[float]] = [[] for _ in range(num_periods)]
+    for tr in sorted_trades:
+        ts = int(tr.get("exitTime", 0))
+        idx = min(num_periods - 1, max(0, int((ts - t_start) / period_len)))
+        buckets[idx].append(float(tr.get("pnl", 0.0)))
+    periods = []
+    profitable = 0
+    active = 0
+    for idx, vals in enumerate(buckets):
+        net = sum(vals)
+        if vals:
+            active += 1
+            if net > 0:
+                profitable += 1
+        periods.append({"period": idx + 1, "trades": len(vals), "netAbs": round(net, 2), "profitable": net > 0 if vals else False})
+    return {
+        "periods": periods,
+        "profitablePeriods": profitable,
+        "activePeriods": active,
+        "totalPeriods": num_periods,
+        "majorityProfitable": active > 0 and profitable > (active / 2.0),
+    }
+
+
+def _compute_strategy_verdict(
+    *,
+    passed_base: bool,
+    not_enough_data: bool,
+    older: dict[str, Any] | None,
+    newer: dict[str, Any] | None,
+    walk_forward: dict[str, Any] | None,
+    stress_net: float | None,
+    ci95: dict[str, Any] | None,
+) -> tuple[str, list[str]]:
+    """Classify strategy into GOOD, WEAK, FAILING, or CAN'T JUDGE."""
+    if not_enough_data or older is None or newer is None:
+        return VERDICT_CANT_JUDGE, []
+    total_net = _safe_float(older.get("netAbs"), 0.0) + _safe_float(newer.get("netAbs"), 0.0)
+    extra_reasons: list[str] = []
+    wf_ok = bool(walk_forward and walk_forward.get("majorityProfitable"))
+    stress_ok = stress_net is not None and stress_net > 0
+    ci_ok = bool(ci95 and ci95.get("aboveZero"))
+    if not wf_ok:
+        extra_reasons.append("Not profitable in most walk-forward periods.")
+    if not stress_ok:
+        s_txt = f"{stress_net:+.2f}" if stress_net is not None else "n/a"
+        extra_reasons.append(f"Loses money with +50% costs ({s_txt}).")
+    if not ci_ok:
+        lo = ci95["low"] if ci95 else 0.0
+        extra_reasons.append(f"95% confidence range is not strictly above zero (low {lo:+.2f}).")
+
+    if passed_base and wf_ok and stress_ok and ci_ok:
+        return VERDICT_GOOD, []
+    if total_net <= 0:
+        return VERDICT_FAILING, extra_reasons
+    return VERDICT_WEAK, extra_reasons
 
 
 def _compute_daily_swap(
@@ -1696,10 +1855,15 @@ def _run_backtest_segment(
     swap_mode: int,
     slippage_points: float,
     commission_per_lot: float,
+    cost_multiplier: float = 1.0,
+    m1_buckets: dict[int, list[dict[str, Any]]] | None = None,
+    trade_sink: list[dict[str, Any]] | None = None,
     cancel_event: threading.Event | None = None,
     progress_cb: Callable[[float], None] | None = None,
 ) -> dict[str, Any] | None:
     """Run one chronological segment with strict next-bar execution and shared bot rules."""
+    eff_slippage = slippage_points * cost_multiplier
+    eff_commission = commission_per_lot * cost_multiplier
     value_per_price_unit_per_lot = (tick_value / tick_size) if tick_size > 0 else 0.0
     equity = initial_equity
     peak_equity = initial_equity
@@ -1747,19 +1911,22 @@ def _run_backtest_segment(
         assert open_pos is not None
         direction = 1.0 if open_pos["side"] == "Buy" else -1.0
         gross = (exit_price - open_pos["entry_price"]) * direction * value_per_price_unit_per_lot * lot
-        comm = commission_per_lot * lot
+        comm = eff_commission * lot
         swap_accrued = float(open_pos.get("swap", 0.0))
         pnl = gross - comm + swap_accrued
         total_commission += comm
         equity += gross - comm
-        trades.append({
+        tr_rec = {
             "side": open_pos["side"],
             "entryTime": open_pos["entry_time"],
             "exitTime": exit_time,
             "pnl": pnl,
             "swap": swap_accrued,
             "reason": reason,
-        })
+        }
+        trades.append(tr_rec)
+        if trade_sink is not None:
+            trade_sink.append(tr_rec)
         open_pos = None
         record_equity(equity)
 
@@ -1800,10 +1967,10 @@ def _run_backtest_segment(
             day_start_equity = equity
             trades_today = 0
 
-        spread_pts = float(bar["spread"])
+        spread_pts = float(bar["spread"]) * cost_multiplier
         spread_price = spread_pts * point
         half_spread = spread_price / 2.0
-        slip_price = slippage_points * point
+        slip_price = eff_slippage * point
 
         # 1) Execute pending exit at the OPEN of this candle (no look-ahead).
         if pending_exit_reason is not None and open_pos is not None:
@@ -1839,8 +2006,8 @@ def _run_backtest_segment(
                     volume_min=volume_min,
                     volume_max=volume_max,
                     volume_step=volume_step,
-                    slippage_points=slippage_points,
-                    commission_per_lot=commission_per_lot,
+                    slippage_points=eff_slippage,
+                    commission_per_lot=eff_commission,
                 )
                 if lot <= 0:
                     skipped_risk += 1
@@ -1865,22 +2032,16 @@ def _run_backtest_segment(
                     trades_today += 1
             pending_entry = None
 
-        # 3) Check intrabar SL / TP (conservative: SL checked first on ties).
+        # 3) Check intrabar SL / TP using M1 candles when available (else assume SL first).
         if open_pos is not None:
-            if open_pos["side"] == "Buy":
-                low_bid = bar["low"] - half_spread
-                high_bid = bar["high"] - half_spread
-                if low_bid <= open_pos["sl"]:
-                    close_position(open_pos["sl"] - slip_price, bar_time, "SL", open_pos["lot"])
-                elif high_bid >= open_pos["tp"]:
-                    close_position(open_pos["tp"], bar_time, "TP", open_pos["lot"])
-            else:
-                high_ask = bar["high"] + half_spread
-                low_ask = bar["low"] + half_spread
-                if high_ask >= open_pos["sl"]:
-                    close_position(open_pos["sl"] + slip_price, bar_time, "SL", open_pos["lot"])
-                elif low_ask <= open_pos["tp"]:
-                    close_position(open_pos["tp"], bar_time, "TP", open_pos["lot"])
+            m1_slice = m1_buckets.get((bar_time // H1_SECONDS) * H1_SECONDS) if m1_buckets else None
+            hit = _resolve_intrabar_hit(
+                open_pos["side"], open_pos["sl"], open_pos["tp"],
+                bar, half_spread, slip_price, m1_slice,
+            )
+            if hit is not None:
+                hit_reason, hit_price, hit_time = hit
+                close_position(hit_price, hit_time, hit_reason, open_pos["lot"])
 
         # Advance strictly closed H4 bar pointer relative to H1 bar close.
         h1_close_time = bar_time + H1_SECONDS
@@ -1986,6 +2147,7 @@ def run_trend_breakout_backtest(
     symbol: str,
     h1_bars: list[dict[str, Any]],
     h4_bars: list[dict[str, Any]],
+    m1_bars: list[dict[str, Any]] | None = None,
     info,
     initial_equity: float,
     now: float,
@@ -1994,7 +2156,7 @@ def run_trend_breakout_backtest(
     cancel_event: threading.Event | None = None,
     progress_cb: Callable[[float, str], None] | None = None,
 ) -> dict[str, Any] | None:
-    """Run full 70/30 out-of-sample backtest using shared live bot strategy & risk functions."""
+    """Run full 70/30 out-of-sample backtest + walk-forward, +50% cost stress test, and 95% CI."""
     config_hash = _backtest_config_hash(symbol, info)
     tested_at = int(now)
     expires_at = tested_at + BACKTEST_PASS_TTL_SECONDS
@@ -2003,12 +2165,17 @@ def run_trend_breakout_backtest(
         return {
             "symbol": symbol,
             "status": "NOT_ENOUGH_DATA",
+            "verdict": VERDICT_CANT_JUDGE,
             "passed": False,
             "reasons": [
                 f"Insufficient history ({len(h1_bars)} H1 bars, {len(h4_bars)} H4 bars; need at least {BACKTEST_MIN_H1_BARS} H1 and {H4_EMA_SLOW + 10} H4)."
             ],
             "older": None,
             "newer": None,
+            "walkForward": None,
+            "stressTest": None,
+            "confidence95": None,
+            "usedM1": bool(m1_bars),
             "equity": round(initial_equity, 2),
             "h1Bars": len(h1_bars),
             "h4Bars": len(h4_bars),
@@ -2020,6 +2187,7 @@ def run_trend_breakout_backtest(
 
     h1_sorted = sorted(h1_bars, key=lambda b: int(b["time"]))
     h4_sorted = sorted(h4_bars, key=lambda b: int(b["time"]))
+    m1_buckets = _bucket_m1_bars(m1_bars, H1_SECONDS)
 
     if progress_cb:
         progress_cb(10.0, "Computing H4 EMAs and H1 ATR")
@@ -2050,9 +2218,11 @@ def run_trend_breakout_backtest(
         swap_mode=int(getattr(info, "swap_mode", 0) or 0),
         slippage_points=slippage_points,
         commission_per_lot=commission_per_lot,
+        m1_buckets=m1_buckets,
         cancel_event=cancel_event,
     )
 
+    all_trades: list[dict[str, Any]] = []
     if progress_cb:
         progress_cb(15.0, "Simulating older 70%")
     older = _run_backtest_segment(
@@ -2060,6 +2230,7 @@ def run_trend_breakout_backtest(
         h1_sorted,
         warmup_start,
         split_idx,
+        trade_sink=all_trades,
         progress_cb=(lambda frac: progress_cb(15.0 + frac * 55.0, "Simulating older 70%")) if progress_cb else None,
         **common,
     )
@@ -2073,55 +2244,41 @@ def run_trend_breakout_backtest(
         h1_sorted,
         split_idx,
         len(h1_sorted),
+        trade_sink=all_trades,
         progress_cb=(lambda frac: progress_cb(70.0 + frac * 28.0, "Simulating newest 30%")) if progress_cb else None,
         **common,
     )
     if newer is None:
         return None
 
-    reasons: list[str] = []
-    not_enough_data = False
-    if newer["trades"] < BACKTEST_MIN_NEW_TRADES:
-        not_enough_data = True
-        reasons.append(f"Newest 30% has {newer['trades']} trades (need at least {BACKTEST_MIN_NEW_TRADES}).")
-    if older["netAbs"] <= 0:
-        reasons.append(f"Older 70% is not profitable ({older['netAbs']:+.2f}).")
-    if newer["netAbs"] <= 0:
-        reasons.append(f"Newest 30% is not profitable ({newer['netAbs']:+.2f}).")
-    pf_ok = newer["profitFactorInfinite"] or (newer["profitFactor"] is not None and newer["profitFactor"] >= BACKTEST_MIN_PROFIT_FACTOR)
-    if not pf_ok:
-        pf_display = f"{newer['profitFactor']:.2f}" if newer["profitFactor"] is not None else "0.00"
-        reasons.append(f"Newest 30% profit factor is {pf_display} (need at least {BACKTEST_MIN_PROFIT_FACTOR:.1f}).")
-    if newer["maxDdPct"] > BACKTEST_MAX_DD_PCT:
-        reasons.append(f"Newest 30% max drawdown is {newer['maxDdPct']:.2f}% (max {BACKTEST_MAX_DD_PCT:.0f}%).")
+    stress_older = _run_backtest_segment("Older 70% (+50% costs)", h1_sorted, warmup_start, split_idx, cost_multiplier=BACKTEST_COST_STRESS_MULT, **common)
+    stress_newer = _run_backtest_segment("Newest 30% (+50% costs)", h1_sorted, split_idx, len(h1_sorted), cost_multiplier=BACKTEST_COST_STRESS_MULT, **common)
+    if stress_older is None or stress_newer is None:
+        return None
+    stress_net = round(stress_older["netAbs"] + stress_newer["netAbs"], 2)
+    walk_forward = _compute_walk_forward(all_trades)
+    ci95 = _compute_confidence_interval_95([float(t["pnl"]) for t in all_trades])
 
-    if not reasons:
-        status = "PASSED"
-        passed = True
-    elif not_enough_data:
-        status = "NOT_ENOUGH_DATA"
-        passed = False
-    else:
-        status = "FAILED"
-        passed = False
-
+    res = _finalize_strategy_result(
+        strategy_id=STRATEGY_TREND_BREAKOUT,
+        symbol=symbol,
+        older=older,
+        newer=newer,
+        initial_equity=initial_equity,
+        h1_count=len(h1_sorted),
+        h4_count=len(h4_sorted),
+        m15_count=0,
+        tested_at=tested_at,
+        expires_at=expires_at,
+        config_hash=config_hash,
+        walk_forward=walk_forward,
+        stress_net=stress_net,
+        ci95=ci95,
+        used_m1=bool(m1_buckets),
+    )
     if progress_cb:
         progress_cb(100.0, "Complete")
-    return {
-        "symbol": symbol,
-        "status": status,
-        "passed": passed,
-        "reasons": reasons,
-        "older": older,
-        "newer": newer,
-        "equity": round(initial_equity, 2),
-        "h1Bars": len(h1_sorted),
-        "h4Bars": len(h4_sorted),
-        "testedAt": tested_at,
-        "expiresAt": expires_at,
-        "configHash": config_hash,
-        "note": "Historical high-impact news timestamps are unavailable from MT5; news filter is not applied in backtests.",
-    }
+    return res
 
 
 def _finalize_strategy_result(
@@ -2137,6 +2294,10 @@ def _finalize_strategy_result(
     tested_at: int,
     expires_at: int,
     config_hash: str,
+    walk_forward: dict[str, Any] | None = None,
+    stress_net: float | None = None,
+    ci95: dict[str, Any] | None = None,
+    used_m1: bool = False,
 ) -> dict[str, Any]:
     reasons: list[str] = []
     not_enough_data = False
@@ -2154,7 +2315,19 @@ def _finalize_strategy_result(
     if newer["maxDdPct"] > BACKTEST_MAX_DD_PCT:
         reasons.append(f"Newest 30% max drawdown is {newer['maxDdPct']:.2f}% (max {BACKTEST_MAX_DD_PCT:.0f}%).")
 
-    if not reasons:
+    passed_base = not reasons
+    verdict, extra_reasons = _compute_strategy_verdict(
+        passed_base=passed_base,
+        not_enough_data=not_enough_data,
+        older=older,
+        newer=newer,
+        walk_forward=walk_forward,
+        stress_net=stress_net,
+        ci95=ci95,
+    )
+    all_reasons = reasons + extra_reasons
+
+    if verdict == VERDICT_GOOD:
         status = "PASSED"
         passed = True
     elif not_enough_data:
@@ -2169,10 +2342,19 @@ def _finalize_strategy_result(
         "strategyName": STRATEGY_NAME_BY_ID.get(strategy_id, strategy_id),
         "symbol": symbol,
         "status": status,
+        "verdict": verdict,
         "passed": passed,
-        "reasons": reasons,
+        "reasons": all_reasons,
         "older": older,
         "newer": newer,
+        "walkForward": walk_forward,
+        "stressTest": {
+            "costMultiplier": BACKTEST_COST_STRESS_MULT,
+            "netAbs": stress_net,
+            "profitable": stress_net is not None and stress_net > 0,
+        } if stress_net is not None else None,
+        "confidence95": ci95,
+        "usedM1": used_m1,
         "equity": round(initial_equity, 2),
         "h1Bars": h1_count,
         "h4Bars": h4_count,
@@ -2215,9 +2397,14 @@ def _run_intraday_segment(
     h1_bars: list[dict[str, Any]],
     h1_ema_fast: list[float],
     h1_ema_slow: list[float],
+    cost_multiplier: float = 1.0,
+    m1_buckets: dict[int, list[dict[str, Any]]] | None = None,
+    trade_sink: list[dict[str, Any]] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any] | None:
     """Run one chronological M15 segment for strategies B, C, or D (next-bar open, no look-ahead)."""
+    eff_slippage = slippage_points * cost_multiplier
+    eff_commission = commission_per_lot * cost_multiplier
     value_per_price_unit_per_lot = (tick_value / tick_size) if tick_size > 0 else 0.0
     equity = initial_equity
     peak_equity = initial_equity
@@ -2264,19 +2451,22 @@ def _run_intraday_segment(
         assert open_pos is not None
         direction = 1.0 if open_pos["side"] == "Buy" else -1.0
         gross = (exit_price - open_pos["entry_price"]) * direction * value_per_price_unit_per_lot * lot
-        comm = commission_per_lot * lot
+        comm = eff_commission * lot
         swap_accrued = float(open_pos.get("swap", 0.0))
         pnl = gross - comm + swap_accrued
         total_commission += comm
         equity += gross - comm
-        trades.append({
+        tr_rec = {
             "side": open_pos["side"],
             "entryTime": open_pos["entry_time"],
             "exitTime": exit_time,
             "pnl": pnl,
             "swap": swap_accrued,
             "reason": reason,
-        })
+        }
+        trades.append(tr_rec)
+        if trade_sink is not None:
+            trade_sink.append(tr_rec)
         open_pos = None
         record_equity(equity)
 
@@ -2312,10 +2502,10 @@ def _run_intraday_segment(
             lrb_low = None
             lrb_traded_today = False
 
-        spread_pts = float(bar["spread"])
+        spread_pts = float(bar["spread"]) * cost_multiplier
         spread_price = spread_pts * point
         half_spread = spread_price / 2.0
-        slip_price = slippage_points * point
+        slip_price = eff_slippage * point
 
         # 1) Execute pending exit at OPEN of bar i (no look-ahead).
         if pending_exit_reason is not None and open_pos is not None:
@@ -2364,22 +2554,16 @@ def _run_intraday_segment(
                         lrb_traded_today = True
             pending_entry = None
 
-        # 3) Check intrabar SL / TP (conservative: SL first on ties).
+        # 3) Check intrabar SL / TP using M1 candles when available (else assume SL first).
         if open_pos is not None:
-            if open_pos["side"] == "Buy":
-                low_bid = bar["low"] - half_spread
-                high_bid = bar["high"] - half_spread
-                if low_bid <= open_pos["sl"]:
-                    close_position(open_pos["sl"] - slip_price, bar_time, "SL", open_pos["lot"])
-                elif open_pos["tp"] is not None and high_bid >= open_pos["tp"]:
-                    close_position(open_pos["tp"], bar_time, "TP", open_pos["lot"])
-            else:
-                high_ask = bar["high"] + half_spread
-                low_ask = bar["low"] + half_spread
-                if high_ask >= open_pos["sl"]:
-                    close_position(open_pos["sl"] + slip_price, bar_time, "SL", open_pos["lot"])
-                elif open_pos["tp"] is not None and low_ask <= open_pos["tp"]:
-                    close_position(open_pos["tp"], bar_time, "TP", open_pos["lot"])
+            m1_slice = m1_buckets.get((bar_time // M15_SECONDS) * M15_SECONDS) if m1_buckets else None
+            hit = _resolve_intrabar_hit(
+                open_pos["side"], open_pos["sl"], open_pos["tp"],
+                bar, half_spread, slip_price, m1_slice,
+            )
+            if hit is not None:
+                hit_reason, hit_price, hit_time = hit
+                close_position(hit_price, hit_time, hit_reason, open_pos["lot"])
 
         # Track 06:00-08:00 UTC range using closed M15 bars.
         if LRB_RANGE_START_HOUR <= hour < LRB_RANGE_END_HOUR:
@@ -2520,15 +2704,17 @@ def run_all_strategies_backtest(
     h1_bars: list[dict[str, Any]],
     h4_bars: list[dict[str, Any]],
     m15_bars: list[dict[str, Any]],
+    m1_bars: list[dict[str, Any]] | None = None,
     info,
     initial_equity: float,
+    is_research: bool = False,
     now: float,
     slippage_points: float = SLIPPAGE_POINTS,
     commission_per_lot: float = COMMISSION_PER_LOT,
     cancel_event: threading.Event | None = None,
     progress_cb: Callable[[float, str], None] | None = None,
 ) -> dict[str, Any] | None:
-    """Run all 4 strategies; pick best by older 70% ONLY, then verify that choice on newest 30%."""
+    """Run all 4 strategies with M1 intrabar resolution, walk-forward, +50% cost stress, and 95% CI."""
     tested_at = int(now)
     expires_at = tested_at + BACKTEST_PASS_TTL_SECONDS
     strategies: dict[str, dict[str, Any]] = {}
@@ -2539,6 +2725,7 @@ def run_all_strategies_backtest(
         symbol=symbol,
         h1_bars=h1_bars,
         h4_bars=h4_bars,
+        m1_bars=m1_bars,
         info=info,
         initial_equity=initial_equity,
         now=now,
@@ -2551,10 +2738,12 @@ def run_all_strategies_backtest(
     res_a["strategyId"] = STRATEGY_TREND_BREAKOUT
     res_a["strategyName"] = STRATEGY_NAME_BY_ID[STRATEGY_TREND_BREAKOUT]
     res_a["m15Bars"] = len(m15_bars)
+    res_a["isResearch"] = bool(is_research)
     strategies[STRATEGY_TREND_BREAKOUT] = res_a
 
     m15_sorted = sorted(m15_bars, key=lambda b: int(b["time"]))
     h1_sorted = sorted(h1_bars, key=lambda b: int(b["time"]))
+    m1_m15_buckets = _bucket_m1_bars(m1_bars, M15_SECONDS)
     intraday_ids = (STRATEGY_LONDON_RANGE, STRATEGY_RANGE_REVERSION, STRATEGY_TREND_PULLBACK)
 
     if len(m15_sorted) < BACKTEST_MIN_M15_BARS:
@@ -2564,10 +2753,16 @@ def run_all_strategies_backtest(
                 "strategyName": STRATEGY_NAME_BY_ID[sid],
                 "symbol": symbol,
                 "status": "NOT_ENOUGH_DATA",
+                "verdict": VERDICT_CANT_JUDGE,
                 "passed": False,
+                "isResearch": bool(is_research),
                 "reasons": [f"Insufficient M15 history ({len(m15_sorted)} bars; need at least {BACKTEST_MIN_M15_BARS})."],
                 "older": None,
                 "newer": None,
+                "walkForward": None,
+                "stressTest": None,
+                "confidence95": None,
+                "usedM1": bool(m1_m15_buckets),
                 "equity": round(initial_equity, 2),
                 "h1Bars": len(h1_sorted),
                 "h4Bars": len(h4_bars),
@@ -2615,6 +2810,7 @@ def run_all_strategies_backtest(
             h1_bars=h1_sorted,
             h1_ema_fast=h1_fast,
             h1_ema_slow=h1_slow,
+            m1_buckets=m1_m15_buckets,
             cancel_event=cancel_event,
         )
 
@@ -2627,13 +2823,21 @@ def run_all_strategies_backtest(
             pct, stage = progress_marks[sid]
             if progress_cb:
                 progress_cb(pct, stage)
-            older = _run_intraday_segment(sid, "Older 70%", m15_sorted, warmup_start, split_idx, **common)
+            all_trades: list[dict[str, Any]] = []
+            older = _run_intraday_segment(sid, "Older 70%", m15_sorted, warmup_start, split_idx, trade_sink=all_trades, **common)
             if older is None:
                 return None
-            newer = _run_intraday_segment(sid, "Newest 30%", m15_sorted, split_idx, len(m15_sorted), **common)
+            newer = _run_intraday_segment(sid, "Newest 30%", m15_sorted, split_idx, len(m15_sorted), trade_sink=all_trades, **common)
             if newer is None:
                 return None
-            strategies[sid] = _finalize_strategy_result(
+            s_old = _run_intraday_segment(sid, "Older 70% (+50% costs)", m15_sorted, warmup_start, split_idx, cost_multiplier=BACKTEST_COST_STRESS_MULT, **common)
+            s_new = _run_intraday_segment(sid, "Newest 30% (+50% costs)", m15_sorted, split_idx, len(m15_sorted), cost_multiplier=BACKTEST_COST_STRESS_MULT, **common)
+            if s_old is None or s_new is None:
+                return None
+            stress_net = round(s_old["netAbs"] + s_new["netAbs"], 2)
+            wf = _compute_walk_forward(all_trades)
+            ci95 = _compute_confidence_interval_95([float(t["pnl"]) for t in all_trades])
+            entry = _finalize_strategy_result(
                 strategy_id=sid,
                 symbol=symbol,
                 older=older,
@@ -2645,34 +2849,44 @@ def run_all_strategies_backtest(
                 tested_at=tested_at,
                 expires_at=expires_at,
                 config_hash=_backtest_config_hash(symbol, info, sid),
+                walk_forward=wf,
+                stress_net=stress_net,
+                ci95=ci95,
+                used_m1=bool(m1_m15_buckets),
             )
+            entry["isResearch"] = bool(is_research)
+            strategies[sid] = entry
 
-    # STRICT out-of-sample selection: choose ONLY from older 70%, then check newest 30%.
     selected_id = select_best_strategy_from_older(strategies)
     recommended_id: str | None = None
-    if selected_id is not None and strategies[selected_id].get("passed"):
+    if selected_id is not None and not is_research and strategies[selected_id].get("verdict") == VERDICT_GOOD:
         recommended_id = selected_id
 
-    if recommended_id is not None:
-        summary = f"Recommended: {STRATEGY_NAME_BY_ID[recommended_id]}"
+    if is_research:
+        summary = "Research-equity run (cannot unlock the bot)."
+        top_status = strategies[selected_id]["status"] if selected_id is not None else "NOT_ENOUGH_DATA"
+        top_verdict = strategies[selected_id].get("verdict", VERDICT_CANT_JUDGE) if selected_id is not None else VERDICT_CANT_JUDGE
+        top_passed = False
+        top_reasons = ["Research-equity backtests are for study only and never unlock the bot."]
+    elif recommended_id is not None:
+        summary = f"Recommended (GOOD): {STRATEGY_NAME_BY_ID[recommended_id]}"
         top_status = "PASSED"
+        top_verdict = VERDICT_GOOD
         top_passed = True
-        top_reasons: list[str] = []
+        top_reasons = []
     elif all(s.get("older") is None for s in strategies.values()):
         summary = "Backtest data could not be read or is insufficient — nothing was tested."
         top_status = "NOT_ENOUGH_DATA"
+        top_verdict = VERDICT_CANT_JUDGE
         top_passed = False
         top_reasons = ["No strategy could be tested because required MT5 history was unavailable."]
     else:
         summary = "No recommended strategy. Do not run the bot on this market."
-        top_status = (
-            strategies[selected_id]["status"]
-            if selected_id is not None
-            else (strategies[STRATEGY_TREND_BREAKOUT]["status"])
-        )
+        top_status = strategies[selected_id]["status"] if selected_id is not None else strategies[STRATEGY_TREND_BREAKOUT]["status"]
+        top_verdict = strategies[selected_id].get("verdict", VERDICT_CANT_JUDGE) if selected_id is not None else VERDICT_CANT_JUDGE
         top_passed = False
         top_reasons = (
-            [f"Best on older 70% ({STRATEGY_NAME_BY_ID[selected_id]}) failed newest 30% check."] + list(strategies[selected_id]["reasons"])
+            [f"Best on older 70% ({STRATEGY_NAME_BY_ID[selected_id]}) is {top_verdict} (only GOOD unlocks the bot)."] + list(strategies[selected_id]["reasons"])
             if selected_id is not None
             else ["No strategy was profitable on the older 70% segment."]
         )
@@ -2683,7 +2897,10 @@ def run_all_strategies_backtest(
     return {
         "symbol": symbol,
         "status": top_status,
+        "verdict": top_verdict,
         "passed": top_passed,
+        "isResearch": bool(is_research),
+        "researchEquity": round(initial_equity, 2) if is_research else None,
         "reasons": top_reasons,
         "selectedFromOlderId": selected_id,
         "recommendedStrategyId": recommended_id,
@@ -2914,7 +3131,7 @@ def _fetch_timeframe_history(
 
 
 class _BacktestManager:
-    """Runs one background read-only backtest at a time with progress and cancel support."""
+    """Runs background read-only backtests (single or all-markets queue) with pause, cancel, and resume."""
 
     def __init__(
         self,
@@ -2924,6 +3141,7 @@ class _BacktestManager:
         store_path: Path,
         store_lock: Lock,
         now_fn: Callable[[], float],
+        queue_path: Path | None = None,
         history_retry_wait: float = HISTORY_RETRY_WAIT_SECONDS,
         history_time_limit: float = HISTORY_FETCH_TIME_LIMIT_SECONDS,
         history_max_retries: int = HISTORY_CHUNK_MAX_RETRIES,
@@ -2932,6 +3150,7 @@ class _BacktestManager:
         self._terminal_lock = terminal_lock
         self._store_path = store_path
         self._store_lock = store_lock
+        self._queue_path = queue_path if queue_path is not None else store_path.with_name("backtest-queue.json")
         self._now_fn = now_fn
         self._history_retry_wait = history_retry_wait
         self._history_time_limit = history_time_limit
@@ -2939,18 +3158,56 @@ class _BacktestManager:
         self._lock = Lock()
         self._thread: threading.Thread | None = None
         self._cancel = threading.Event()
+        self._pause_requested = threading.Event()
         self._job: dict[str, Any] = {"status": "idle", "progress": 0.0, "stage": "", "symbol": None}
+        self._queue: dict[str, Any] = self._load_queue()
 
-    def start(self, login: str, server: str, symbol: str) -> dict[str, Any]:
+    def _load_queue(self) -> dict[str, Any]:
+        default_q: dict[str, Any] = {
+            "status": "idle", "accountKey": None, "total": 0, "completed": [],
+            "pending": [], "errors": {}, "researchEquity": None, "updatedAt": 0,
+        }
+        if not self._queue_path.exists():
+            return default_q
+        try:
+            data = json.loads(self._queue_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("pending"), list):
+                # Never auto-resume on restart; mark running queues as paused so user can resume.
+                if data.get("status") == "running":
+                    data["status"] = "paused"
+                return {**default_q, **data}
+        except (OSError, json.JSONDecodeError):
+            pass
+        return default_q
+
+    def _save_queue(self) -> None:
+        self._queue["updatedAt"] = int(self._now_fn())
+        try:
+            _atomic_write_json(self._queue_path, self._queue)
+        except OSError:
+            pass
+
+    def _normalize_research_equity(self, value: Any) -> float | None:
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            num = float(value)
+        except (TypeError, ValueError):
+            return None
+        return num if math.isfinite(num) and num > 0 else None
+
+    def start(self, login: str, server: str, symbol: str, *, research_equity: float | None = None) -> dict[str, Any]:
+        eq_override = self._normalize_research_equity(research_equity)
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return {
                     "status": "already_running",
                     "symbol": self._job.get("symbol"),
                     "message": f"Backtest for {self._job.get('symbol')} is already running.",
-                    "job": dict(self._job),
+                    "job": self._public_job(),
                 }
             self._cancel = threading.Event()
+            self._pause_requested = threading.Event()
             cancel_event = self._cancel
             job_id = secrets.token_hex(6)
             started_at = int(self._now_fn())
@@ -2960,15 +3217,17 @@ class _BacktestManager:
                 "accountKey": _account_key(server, login),
                 "status": "running",
                 "progress": 2.0,
-                "stage": "Loading 3 years of MT5 history",
+                "stage": "Loading up to 5 years of MT5 history",
                 "startedAt": started_at,
                 "finishedAt": None,
                 "error": None,
                 "result": None,
+                "isResearch": eq_override is not None,
+                "researchEquity": eq_override,
             }
             thread = threading.Thread(
                 target=self._run,
-                args=(login, server, symbol, cancel_event, job_id),
+                args=(login, server, symbol, cancel_event, job_id, eq_override),
                 name=f"traider-backtest-{symbol}",
                 daemon=True,
             )
@@ -2976,16 +3235,155 @@ class _BacktestManager:
             thread.start()
             return {"status": "started", "jobId": job_id, "symbol": symbol, "job": self._public_job()}
 
+    def start_all(self, login: str, server: str, symbols: list[str], *, research_equity: float | None = None) -> dict[str, Any]:
+        clean = list(dict.fromkeys(s.strip() for s in symbols if isinstance(s, str) and s.strip()))
+        if not clean:
+            return {"status": "no_symbols", "message": "No MT5 symbols were returned to backtest."}
+        eq_override = self._normalize_research_equity(research_equity)
+        key = _account_key(server, login)
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return {"status": "already_running", "symbol": self._job.get("symbol"), "message": "A backtest is already running."}
+            self._queue = {
+                "status": "running",
+                "accountKey": key,
+                "total": len(clean),
+                "completed": [],
+                "pending": clean,
+                "errors": {},
+                "researchEquity": eq_override,
+                "updatedAt": int(self._now_fn()),
+            }
+            self._save_queue()
+            self._cancel = threading.Event()
+            self._pause_requested = threading.Event()
+            cancel_event = self._cancel
+            pause_event = self._pause_requested
+            thread = threading.Thread(
+                target=self._run_queue,
+                args=(login, server, cancel_event, pause_event),
+                name="traider-backtest-queue",
+                daemon=True,
+            )
+            self._thread = thread
+            thread.start()
+            return {"status": "started", "total": len(clean), "queue": self._public_queue()}
+
+    def pause(self) -> dict[str, Any]:
+        with self._lock:
+            if self._queue.get("status") != "running":
+                return {"status": self._queue.get("status", "idle"), "message": "No active queue to pause."}
+            self._pause_requested.set()
+            self._queue["status"] = "paused"
+            self._save_queue()
+            return {"status": "paused", "queue": self._public_queue()}
+
+    def resume(self, login: str, server: str) -> dict[str, Any]:
+        key = _account_key(server, login)
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return {"status": "already_running", "message": "A backtest is already running."}
+            if not self._queue.get("pending"):
+                return {"status": "idle", "message": "No paused queue items left to resume."}
+            if self._queue.get("accountKey") not in (None, key):
+                return {"status": "account_mismatch", "message": "Saved queue belongs to a different MT5 account."}
+            self._queue["accountKey"] = key
+            self._queue["status"] = "running"
+            self._save_queue()
+            self._cancel = threading.Event()
+            self._pause_requested = threading.Event()
+            cancel_event = self._cancel
+            pause_event = self._pause_requested
+            thread = threading.Thread(
+                target=self._run_queue,
+                args=(login, server, cancel_event, pause_event),
+                name="traider-backtest-queue",
+                daemon=True,
+            )
+            self._thread = thread
+            thread.start()
+            return {"status": "resumed", "queue": self._public_queue()}
+
     def cancel(self) -> dict[str, Any]:
         with self._lock:
+            has_queue = bool(self._queue.get("pending")) or self._queue.get("status") in ("running", "paused")
             if self._thread is None or not self._thread.is_alive():
+                if has_queue:
+                    self._queue.update({"status": "canceled", "pending": []})
+                    self._save_queue()
+                    return {"status": "canceled", "message": "Backtest queue canceled."}
                 return {"status": "idle", "message": "No backtest is currently running."}
             self._cancel.set()
+            self._pause_requested.clear()
             self._job["stage"] = "Canceling…"
+            if has_queue:
+                self._queue.update({"status": "canceled", "pending": []})
+                self._save_queue()
             return {"status": "canceling", "symbol": self._job.get("symbol")}
 
     def _public_job(self) -> dict[str, Any]:
         return {k: v for k, v in self._job.items() if k != "accountKey"}
+
+    def _public_queue(self) -> dict[str, Any]:
+        q = self._queue
+        return {
+            "status": q.get("status", "idle"),
+            "total": int(q.get("total", 0)),
+            "completedCount": len(q.get("completed", [])),
+            "pendingCount": len(q.get("pending", [])),
+            "errorCount": len(q.get("errors", {})),
+            "errors": dict(q.get("errors", {})),
+            "researchEquity": q.get("researchEquity"),
+            "updatedAt": q.get("updatedAt", 0),
+        }
+
+    def _run_queue(self, login: str, server: str, cancel_event: threading.Event, pause_event: threading.Event) -> None:
+        while not cancel_event.is_set() and not pause_event.is_set():
+            with self._lock:
+                pending = self._queue.get("pending", [])
+                if not pending:
+                    self._queue["status"] = "completed"
+                    self._save_queue()
+                    return
+                sym = pending[0]
+                eq_override = self._queue.get("researchEquity")
+                job_id = secrets.token_hex(6)
+                self._job = {
+                    "jobId": job_id,
+                    "symbol": sym,
+                    "accountKey": _account_key(server, login),
+                    "status": "running",
+                    "progress": 2.0,
+                    "stage": f"Queue: {sym}",
+                    "startedAt": int(self._now_fn()),
+                    "finishedAt": None,
+                    "error": None,
+                    "result": None,
+                    "isResearch": eq_override is not None,
+                    "researchEquity": eq_override,
+                }
+
+            self._run(login, server, sym, cancel_event, job_id, eq_override)
+
+            with self._lock:
+                if cancel_event.is_set():
+                    self._queue["status"] = "canceled"
+                    self._queue["pending"] = []
+                    self._save_queue()
+                    return
+                if self._queue.get("pending") and self._queue["pending"][0] == sym:
+                    self._queue["pending"].pop(0)
+                if self._job.get("status") == "completed":
+                    if sym not in self._queue["completed"]:
+                        self._queue["completed"].append(sym)
+                elif self._job.get("status") == "failed":
+                    # Record symbol error and keep moving through the queue.
+                    self._queue["errors"][sym] = str(self._job.get("error") or "Failed")
+                if pause_event.is_set():
+                    self._queue["status"] = "paused"
+                    self._save_queue()
+                    return
+                self._save_queue()
 
     def snapshot(self, account_key: str) -> dict[str, Any]:
         now = self._now_fn()
@@ -2993,20 +3391,54 @@ class _BacktestManager:
             job = self._public_job() if self._job.get("accountKey") in (None, account_key) else {
                 "status": "idle", "progress": 0.0, "stage": "", "symbol": None,
             }
+            queue = self._public_queue() if self._queue.get("accountKey") in (None, account_key) else {
+                "status": "idle", "total": 0, "completedCount": 0, "pendingCount": 0, "errorCount": 0, "errors": {}, "researchEquity": None, "updatedAt": 0,
+            }
         with self._store_lock:
             store = load_backtest_store(self._store_path)
-        raw_results = store.get("accounts", {}).get(account_key, {})
-        results: dict[str, Any] = {}
-        if isinstance(raw_results, dict):
-            for sym, entry in raw_results.items():
+
+        def _annotate(raw_map: Any, *, research: bool) -> dict[str, Any]:
+            out: dict[str, Any] = {}
+            if not isinstance(raw_map, dict):
+                return out
+            for sym, entry in raw_map.items():
                 if not isinstance(entry, dict):
                     continue
                 item = dict(entry)
                 expires_at = _safe_float(entry.get("expiresAt"), _safe_float(entry.get("testedAt"), 0.0) + BACKTEST_PASS_TTL_SECONDS)
                 item["expired"] = now > expires_at
-                item["validPass"] = bool(entry.get("status") == "PASSED" and entry.get("passed") and not item["expired"])
-                results[sym] = item
-        return {"job": job, "results": results, "strategyLibrary": list(STRATEGY_LIBRARY)}
+                item["isResearch"] = bool(research or entry.get("isResearch"))
+                verdict = entry.get("verdict")
+                ok = (verdict == VERDICT_GOOD) if isinstance(verdict, str) else (entry.get("status") == "PASSED" and bool(entry.get("passed")))
+                item["validPass"] = bool(ok and not item["expired"] and not item["isResearch"])
+                out[sym] = item
+            return out
+
+        results = _annotate(store.get("accounts", {}).get(account_key, {}), research=False)
+        research_results = _annotate(store.get("researchAccounts", {}).get(account_key, {}), research=True)
+        tested_strategies = sum(
+            len(r["strategies"]) if isinstance(r.get("strategies"), dict) else 1
+            for r in results.values()
+        )
+        good_count = sum(
+            sum(1 for s in r["strategies"].values() if isinstance(s, dict) and s.get("verdict") == VERDICT_GOOD)
+            if isinstance(r.get("strategies"), dict)
+            else (1 if r.get("verdict") == VERDICT_GOOD else 0)
+            for r in results.values()
+        )
+        return {
+            "job": job,
+            "queue": queue,
+            "results": results,
+            "researchResults": research_results,
+            "summary": {
+                "marketsTested": len(results),
+                "strategiesTested": tested_strategies,
+                "goodStrategies": good_count,
+                "warning": "Testing many markets and strategies increases the chance that some look good purely by luck.",
+            },
+            "strategyLibrary": list(STRATEGY_LIBRARY),
+        }
 
     def _update_progress(self, job_id: str, progress: float, stage: str) -> None:
         with self._lock:
@@ -3014,7 +3446,7 @@ class _BacktestManager:
                 self._job["progress"] = round(max(0.0, min(100.0, progress)), 1)
                 self._job["stage"] = stage
 
-    def _run(self, login: str, server: str, symbol: str, cancel_event: threading.Event, job_id: str) -> None:
+    def _run(self, login: str, server: str, symbol: str, cancel_event: threading.Event, job_id: str, research_equity: float | None = None) -> None:
         key = _account_key(server, login)
         try:
             # Brief lock: verify account, select symbol in Market Watch, and read terminal info.
@@ -3192,7 +3624,8 @@ class _BacktestManager:
                 h4_bars=fetched["h4"],
                 m15_bars=fetched["m15"],
                 info=fetched["info"],
-                initial_equity=fetched["equity"],
+                initial_equity=research_equity if research_equity is not None else fetched["equity"],
+                is_research=research_equity is not None,
                 now=self._now_fn(),
                 cancel_event=cancel_event,
                 progress_cb=lambda pct, stage: self._update_progress(job_id, 45.0 + pct * 0.55, stage),
@@ -3211,7 +3644,8 @@ class _BacktestManager:
 
             with self._store_lock:
                 store = load_backtest_store(self._store_path)
-                store.setdefault("accounts", {}).setdefault(key, {})[symbol] = result
+                bucket = "researchAccounts" if research_equity is not None else "accounts"
+                store.setdefault(bucket, {}).setdefault(key, {})[symbol] = result
                 save_backtest_store(self._store_path, store)
 
             with self._lock:
@@ -4542,8 +4976,8 @@ def create_bridge(
             )
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False))
-    def start_market_backtest(login: str, server: str, symbol: str) -> dict[str, Any]:
-        """Start a background read-only 3-year H4/H1 backtest for any MT5 symbol."""
+    def start_market_backtest(login: str, server: str, symbol: str, research_equity: float | None = None) -> dict[str, Any]:
+        """Start a background read-only up-to-5-year backtest for any MT5 symbol."""
         clean_login = login.strip()
         clean_server = server.strip()
         clean_symbol = symbol.strip()
@@ -4554,14 +4988,47 @@ def create_bridge(
             info = _get_symbol_for_trading(mt5, clean_symbol)
             if info is None:
                 return {"status": "symbol_unavailable", "message": f"Symbol {clean_symbol} is not offered by this broker."}
-            return backtest_manager.start(clean_login, clean_server, clean_symbol)
+            return backtest_manager.start(clean_login, clean_server, clean_symbol, research_equity=research_equity)
 
         with terminal_lock:
             return verify_account(mt5, clean_login, clean_server, check_and_start)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False))
+    def start_all_markets_backtest(login: str, server: str, research_equity: float | None = None) -> dict[str, Any]:
+        """Queue a read-only backtest across every symbol returned by mt5.symbols_get()."""
+        clean_login = login.strip()
+        clean_server = server.strip()
+
+        def list_and_start(_account):
+            raw = mt5.symbols_get() or ()
+            symbols = [str(getattr(s, "name", "")).strip() for s in raw if getattr(s, "name", None)]
+            if not symbols:
+                return {"status": "no_symbols", "message": "MT5 returned no symbols from symbols_get()."}
+            return backtest_manager.start_all(clean_login, clean_server, symbols, research_equity=research_equity)
+
+        with terminal_lock:
+            return verify_account(mt5, clean_login, clean_server, list_and_start)
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False))
+    def pause_backtest_queue(login: str, server: str) -> dict[str, Any]:
+        """Pause the active all-markets backtest queue without losing remaining symbols."""
+        _ = (login, server)
+        return backtest_manager.pause()
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False))
+    def resume_backtest_queue(login: str, server: str) -> dict[str, Any]:
+        """Resume a paused or restart-interrupted all-markets backtest queue."""
+        clean_login = login.strip()
+        clean_server = server.strip()
+        with terminal_lock:
+            res = verify_account(mt5, clean_login, clean_server, lambda _account: {"status": "ok"})
+        if not isinstance(res, dict) or res.get("status") != "ok":
+            return res
+        return backtest_manager.resume(clean_login, clean_server)
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False))
     def get_backtest_status(login: str, server: str) -> dict[str, Any]:
-        """Read background backtest progress and all saved backtest results for this account."""
+        """Read background backtest progress, queue state, and all saved results for this account."""
         clean_login = login.strip()
         clean_server = server.strip()
         key = _account_key(clean_server, clean_login)
@@ -4569,7 +5036,7 @@ def create_bridge(
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False))
     def cancel_backtest(login: str, server: str) -> dict[str, Any]:
-        """Cancel the currently running background backtest."""
+        """Cancel the currently running background backtest and clear any active queue."""
         _ = (login, server)
         return backtest_manager.cancel()
 

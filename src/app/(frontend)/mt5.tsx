@@ -180,19 +180,63 @@ export type TimeframeCoverage = {
   issue: string | null
   fix: string | null
 }
+export type BacktestVerdict = 'GOOD' | 'WEAK' | 'FAILING' | "CAN'T JUDGE"
+export type WalkForwardSummary = {
+  periods: { period: number; trades: number; netAbs: number; profitable: boolean }[]
+  profitablePeriods: number
+  activePeriods: number
+  totalPeriods: number
+  majorityProfitable: boolean
+}
+export type StressTestSummary = {
+  costMultiplier: number
+  netAbs: number | null
+  profitable: boolean
+}
+export type ConfidenceInterval95 = {
+  count: number
+  mean: number
+  std: number
+  low: number
+  high: number
+  aboveZero: boolean
+}
+export type BacktestQueue = {
+  status: 'idle' | 'running' | 'paused' | 'completed' | 'canceled'
+  total: number
+  completedCount: number
+  pendingCount: number
+  errorCount: number
+  errors: Record<string, string>
+  researchEquity: number | null
+  updatedAt: number
+}
+export type BacktestSummary = {
+  marketsTested: number
+  strategiesTested: number
+  goodStrategies: number
+  warning: string
+}
 export type BacktestResult = {
   symbol: string
   strategyId?: string
   strategyName?: string
   status: 'PASSED' | 'FAILED' | 'NOT_ENOUGH_DATA'
+  verdict?: BacktestVerdict
   passed: boolean
   validPass?: boolean
   expired?: boolean
   configChanged?: boolean
+  isResearch?: boolean
+  researchEquity?: number | null
   selectedFromOlderId?: string | null
   recommendedStrategyId?: string | null
   summary?: string
   strategies?: Record<string, BacktestResult>
+  walkForward?: WalkForwardSummary | null
+  stressTest?: StressTestSummary | null
+  confidence95?: ConfidenceInterval95 | null
+  usedM1?: boolean
   dataCoverage?: Partial<Record<'M15' | 'H1' | 'H4', TimeframeCoverage>>
   terminalMaxBars?: number | null
   dataIssues?: string[]
@@ -221,7 +265,10 @@ export type BacktestJob = {
 }
 export type BacktestStatusResponse = {
   job: BacktestJob
+  queue?: BacktestQueue
   results: Record<string, BacktestResult>
+  researchResults?: Record<string, BacktestResult>
+  summary?: BacktestSummary
   strategyLibrary?: StrategyLibraryItem[]
 }
 export type BridgeUpdateStatus = {
@@ -703,12 +750,44 @@ export function useMt5Connection() {
     return (result && typeof result === 'object' ? result : { status: 'unknown', message: 'Unexpected strategy switch response.' }) as DemoActionResult & { strategyId?: string; strategyName?: string }
   }, [])
 
-  const startMarketBacktest = useCallback(async (symbol: string): Promise<DemoActionResult & { jobId?: string }> => {
+  const startMarketBacktest = useCallback(async (symbol: string, researchEquity?: number): Promise<DemoActionResult & { jobId?: string }> => {
     const active = session.current
     if (!active) throw new Error('Connect your MT5 account first.')
     const { login, server, token, protocol } = active
-    const result = await callTool('start_market_backtest', { login, server, symbol }, token, AbortSignal.any([active.signal, AbortSignal.timeout(12000)]), protocol)
+    const args: Record<string, unknown> = { login, server, symbol }
+    if (typeof researchEquity === 'number' && Number.isFinite(researchEquity) && researchEquity > 0) {
+      args.research_equity = researchEquity
+    }
+    const result = await callTool('start_market_backtest', args, token, AbortSignal.any([active.signal, AbortSignal.timeout(12000)]), protocol)
     return (result && typeof result === 'object' ? result : { status: 'unknown', message: 'Unexpected backtest start response.' }) as DemoActionResult & { jobId?: string }
+  }, [])
+
+  const startAllMarketsBacktest = useCallback(async (researchEquity?: number): Promise<DemoActionResult & { total?: number; queue?: BacktestQueue }> => {
+    const active = session.current
+    if (!active) throw new Error('Connect your MT5 account first.')
+    const { login, server, token, protocol } = active
+    const args: Record<string, unknown> = { login, server }
+    if (typeof researchEquity === 'number' && Number.isFinite(researchEquity) && researchEquity > 0) {
+      args.research_equity = researchEquity
+    }
+    const result = await callTool('start_all_markets_backtest', args, token, AbortSignal.any([active.signal, AbortSignal.timeout(18000)]), protocol)
+    return (result && typeof result === 'object' ? result : { status: 'unknown', message: 'Unexpected queue start response.' }) as DemoActionResult & { total?: number; queue?: BacktestQueue }
+  }, [])
+
+  const pauseBacktestQueue = useCallback(async (): Promise<DemoActionResult & { queue?: BacktestQueue }> => {
+    const active = session.current
+    if (!active) throw new Error('Connect your MT5 account first.')
+    const { login, server, token, protocol } = active
+    const result = await callTool('pause_backtest_queue', { login, server }, token, AbortSignal.any([active.signal, AbortSignal.timeout(10000)]), protocol)
+    return (result && typeof result === 'object' ? result : { status: 'unknown', message: 'Unexpected pause response.' }) as DemoActionResult & { queue?: BacktestQueue }
+  }, [])
+
+  const resumeBacktestQueue = useCallback(async (): Promise<DemoActionResult & { queue?: BacktestQueue }> => {
+    const active = session.current
+    if (!active) throw new Error('Connect your MT5 account first.')
+    const { login, server, token, protocol } = active
+    const result = await callTool('resume_backtest_queue', { login, server }, token, AbortSignal.any([active.signal, AbortSignal.timeout(10000)]), protocol)
+    return (result && typeof result === 'object' ? result : { status: 'unknown', message: 'Unexpected resume response.' }) as DemoActionResult & { queue?: BacktestQueue }
   }, [])
 
   const getBacktestStatus = useCallback(async (signal?: AbortSignal): Promise<BacktestStatusResponse> => {
@@ -815,6 +894,9 @@ export function useMt5Connection() {
     setDemoSymbol,
     setDemoStrategy,
     startMarketBacktest,
+    startAllMarketsBacktest,
+    pauseBacktestQueue,
+    resumeBacktestQueue,
     getBacktestStatus,
     cancelBacktest,
     checkBridgeUpdate,
@@ -884,7 +966,7 @@ export function Mt5ConnectedCard({ account, openSetup }: { account: Verified; op
   </section>
 }
 
-export function Mt5Setup({ connection, paired, savedAccount, bridgeStatus, connect, disconnect, forgetBrowser, checkBridgeUpdate, updateBridge }: Omit<ReturnType<typeof useMt5Connection>, 'readOverview' | 'readDemoState' | 'placeDemoOrder' | 'closeDemoPosition' | 'setDemoOrdersBlocked' | 'startDemoBot' | 'stopDemoBot' | 'resetDrawdownHalt' | 'getMarketRecommendations' | 'listMt5Markets' | 'setDemoSymbol' | 'setDemoStrategy' | 'startMarketBacktest' | 'getBacktestStatus' | 'cancelBacktest'>) {
+export function Mt5Setup({ connection, paired, savedAccount, bridgeStatus, connect, disconnect, forgetBrowser, checkBridgeUpdate, updateBridge }: Omit<ReturnType<typeof useMt5Connection>, 'readOverview' | 'readDemoState' | 'placeDemoOrder' | 'closeDemoPosition' | 'setDemoOrdersBlocked' | 'startDemoBot' | 'stopDemoBot' | 'resetDrawdownHalt' | 'getMarketRecommendations' | 'listMt5Markets' | 'setDemoSymbol' | 'setDemoStrategy' | 'startMarketBacktest' | 'startAllMarketsBacktest' | 'pauseBacktestQueue' | 'resumeBacktestQueue' | 'getBacktestStatus' | 'cancelBacktest'>) {
   const [origin, setOrigin] = useState('')
   const [login, setLogin] = useState('')
   const [server, setServer] = useState('')

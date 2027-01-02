@@ -1,7 +1,7 @@
 'use client'
 
 import { useEffect, useRef, useState } from 'react'
-import type { BacktestJob, BacktestResult, BacktestSegmentSummary, MarketRecommendationItem, Mt5CatalogItem, Mt5CatalogPage, MyMarket } from './mt5'
+import type { BacktestJob, BacktestQueue, BacktestResult, BacktestSegmentSummary, BacktestSummary, BacktestVerdict, MarketRecommendationItem, Mt5CatalogItem, Mt5CatalogPage, MyMarket } from './mt5'
 import { UseMarketButton, type MarketSwitchGuards, type SwitchMarketRequest } from './use-market'
 
 const card = 'rounded-xl border border-line bg-panel p-4 sm:p-5'
@@ -12,23 +12,35 @@ function formatPf(seg: BacktestSegmentSummary): string {
   return seg.profitFactor === null ? '0.00' : seg.profitFactor.toFixed(2)
 }
 
+function getEffectiveVerdict(res: BacktestResult): BacktestVerdict {
+  if (res.verdict) return res.verdict
+  if (res.status === 'PASSED' && res.passed) return 'GOOD'
+  if (res.status === 'NOT_ENOUGH_DATA') return "CAN'T JUDGE"
+  return 'FAILING'
+}
+
 function backtestBadge(res?: BacktestResult): { label: string; cls: string } | null {
   if (!res) return null
-  if (res.status === 'PASSED' && res.passed && !res.expired && !res.configChanged) {
-    return { label: 'PASSED', cls: 'border-mint/30 bg-[#1a2d29] text-mint' }
-  }
-  if (res.status === 'PASSED' && (res.expired || res.configChanged)) {
+  if (res.expired || res.configChanged) {
     return { label: 'EXPIRED', cls: 'border-amber/30 bg-[#32281f] text-amber' }
   }
-  if (res.status === 'NOT_ENOUGH_DATA') {
-    return { label: 'NOT ENOUGH DATA', cls: 'border-amber/30 bg-[#32281f] text-amber' }
-  }
-  return { label: 'FAILED', cls: 'border-rose/30 bg-[#33222d] text-rose' }
+  const v = getEffectiveVerdict(res)
+  if (v === 'GOOD') return { label: 'GOOD', cls: 'border-mint/30 bg-[#1a2d29] text-mint' }
+  if (v === 'WEAK') return { label: 'WEAK', cls: 'border-amber/30 bg-[#32281f] text-amber' }
+  if (v === "CAN'T JUDGE") return { label: "CAN'T JUDGE", cls: 'border-line bg-canvas text-muted' }
+  return { label: 'FAILING', cls: 'border-rose/30 bg-[#33222d] text-rose' }
+}
+
+const VERDICT_RANK: Record<BacktestVerdict, number> = {
+  GOOD: 0,
+  WEAK: 1,
+  "CAN'T JUDGE": 2,
+  FAILING: 3,
 }
 
 function buildWarnings(symbol: string, rec?: MarketRecommendationItem, open?: boolean, bt?: BacktestResult): string[] {
   const warnings: string[] = []
-  const btValid = Boolean(bt ? (bt.status === 'PASSED' && bt.passed && !bt.expired && !bt.configChanged) : rec?.backtested)
+  const btValid = Boolean(bt ? (getEffectiveVerdict(bt) === 'GOOD' && !bt.isResearch && !bt.expired && !bt.configChanged) : rec?.backtested)
   if (rec) {
     warnings.push(...rec.reasons)
   } else if (open === false) {
@@ -259,15 +271,23 @@ export function MyMarketsSection({
   unavailableSymbols,
   recommendations,
   backtestJob,
+  backtestQueue,
+  backtestSummary,
   backtestResults,
+  backtestResearchResults,
   backtestQueueRemaining,
   backtestNotice,
+  researchEquityInput,
+  onResearchEquityChange,
   switchGuards,
   onRemoveMarket,
   onOpenOnTrade,
   onRequestSwitch,
   onRunBacktest,
   onRunBacktestAll,
+  onRunBacktestAllBroker,
+  onPauseQueue,
+  onResumeQueue,
   onCancelBacktest,
   onCompareResult,
 }: {
@@ -279,23 +299,45 @@ export function MyMarketsSection({
   unavailableSymbols: ReadonlySet<string>
   recommendations?: MarketRecommendationItem[]
   backtestJob?: BacktestJob
+  backtestQueue?: BacktestQueue
+  backtestSummary?: BacktestSummary
   backtestResults?: Record<string, BacktestResult>
+  backtestResearchResults?: Record<string, BacktestResult>
   backtestQueueRemaining?: number
   backtestNotice?: string
+  researchEquityInput?: string
+  onResearchEquityChange?: (val: string) => void
   switchGuards: MarketSwitchGuards
   onRemoveMarket: (symbol: string) => string | null
   onOpenOnTrade: (symbol: string) => void
   onRequestSwitch: (req: SwitchMarketRequest) => void
   onRunBacktest?: (symbol: string) => void
   onRunBacktestAll?: () => void
+  onRunBacktestAllBroker?: () => void
+  onPauseQueue?: () => void
+  onResumeQueue?: () => void
   onCancelBacktest?: () => void
   onCompareResult?: (res: BacktestResult) => void
 }) {
   const [removeNotice, setRemoveNotice] = useState('')
   const [expandedSymbol, setExpandedSymbol] = useState<string | null>(null)
+  const [verdictFilter, setVerdictFilter] = useState<'ALL' | BacktestVerdict>('ALL')
+  const [sortBy, setSortBy] = useState<'recent' | 'symbol' | 'verdict' | 'net' | 'pf' | 'dd'>('recent')
+  const [showResearch, setShowResearch] = useState(false)
   const recMap = new Map((recommendations ?? []).map((r) => [r.symbol, r]))
   const running = backtestJob?.status === 'running'
-  const sortedResults = Object.values(backtestResults ?? {}).sort((a, b) => b.testedAt - a.testedAt)
+  const queuePaused = backtestQueue?.status === 'paused' && (backtestQueue.pendingCount ?? 0) > 0
+  const activeResults = showResearch ? (backtestResearchResults ?? {}) : (backtestResults ?? {})
+  const sortedResults = Object.values(activeResults)
+    .filter((r) => verdictFilter === 'ALL' || getEffectiveVerdict(r) === verdictFilter)
+    .sort((a, b) => {
+      if (sortBy === 'symbol') return a.symbol.localeCompare(b.symbol)
+      if (sortBy === 'verdict') return VERDICT_RANK[getEffectiveVerdict(a)] - VERDICT_RANK[getEffectiveVerdict(b)]
+      if (sortBy === 'net') return (b.newer?.netAbs ?? -1e9) - (a.newer?.netAbs ?? -1e9)
+      if (sortBy === 'pf') return (b.newer?.profitFactor ?? 0) - (a.newer?.profitFactor ?? 0)
+      if (sortBy === 'dd') return (a.newer?.maxDdPct ?? 1e9) - (b.newer?.maxDdPct ?? 1e9)
+      return b.testedAt - a.testedAt
+    })
 
   function handleRemove(symbol: string) {
     const reason = onRemoveMarket(symbol)
@@ -303,17 +345,55 @@ export function MyMarketsSection({
   }
 
   return <section className={card} aria-labelledby="my-markets-title">
-    <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+    <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
       <div>
         <h2 id="my-markets-title" className="text-base font-semibold">My markets <span className="ml-1 text-muted">({myMarkets.length})</span></h2>
-        <p className="text-xs text-muted">Shared across the Trade chart, Decision Log, Knowledge Base, and Strategy Chat. The bot can start only on markets with a valid passing backtest (30-day expiry).</p>
+        <p className="text-xs text-muted">Up to 5 years of MT5 history with M1 intrabar tie-breaking, walk-forward, +50% cost stress test, and 95% confidence range. Only <strong className="text-mint">GOOD</strong> unlocks the bot.</p>
       </div>
       {onRunBacktestAll && <div className="flex flex-wrap items-center gap-2">
-        {running && onCancelBacktest
-          ? <button type="button" className={`${btn} border-rose/40 text-rose`} onClick={onCancelBacktest}>Cancel backtest</button>
-          : <button type="button" className={btn} disabled={!connected || myMarkets.length === 0} onClick={onRunBacktestAll}>Backtest my markets</button>}
+        {onResearchEquityChange && (
+          <label className="flex items-center gap-1.5 text-[11px] text-muted" title="Optional research-only starting equity. Never unlocks the bot.">
+            <span>Research equity</span>
+            <input
+              type="number"
+              min="1"
+              step="100"
+              placeholder="Live"
+              value={researchEquityInput ?? ''}
+              onChange={(e) => onResearchEquityChange(e.target.value)}
+              className="h-9 w-24 rounded-lg border border-line bg-canvas px-2 text-xs text-ink placeholder:text-muted/60"
+            />
+          </label>
+        )}
+        {running && onPauseQueue && backtestQueue?.status === 'running' && (
+          <button type="button" className={btn} onClick={onPauseQueue}>Pause</button>
+        )}
+        {!running && queuePaused && onResumeQueue && (
+          <button type="button" className={`${btn} border-mint/40 text-mint`} onClick={onResumeQueue}>Resume ({backtestQueue?.pendingCount})</button>
+        )}
+        {running && onCancelBacktest ? (
+          <button type="button" className={`${btn} border-rose/40 text-rose`} onClick={onCancelBacktest}>Cancel</button>
+        ) : (
+          <>
+            <button type="button" className={btn} disabled={!connected || myMarkets.length === 0} onClick={onRunBacktestAll}>Backtest my markets</button>
+            {onRunBacktestAllBroker && (
+              <button type="button" className={btn} disabled={!connected} onClick={onRunBacktestAllBroker}>Backtest all markets</button>
+            )}
+          </>
+        )}
       </div>}
     </div>
+    {researchEquityInput && Number(researchEquityInput) > 0 && (
+      <p role="status" className="mb-3 rounded-lg border border-amber/30 bg-[#32281f] px-3 py-2 text-xs text-amber">
+        <strong>Research equity mode (${Number(researchEquityInput).toLocaleString()}):</strong> Results are for study only and saved separately. They <strong>never</strong> unlock the bot.
+      </p>
+    )}
+    {backtestQueue && (backtestQueue.status === 'running' || backtestQueue.status === 'paused') && (
+      <p role="status" className="mb-3 rounded-lg border border-violet/30 bg-[#241d34] px-3 py-2 text-xs text-ink">
+        All-markets queue: <strong>{backtestQueue.status}</strong> · {backtestQueue.completedCount}/{backtestQueue.total} done · {backtestQueue.pendingCount} remaining
+        {backtestQueue.errorCount > 0 && <span className="text-amber"> · {backtestQueue.errorCount} failed (skipped)</span>}
+      </p>
+    )}
 
     {running && backtestJob && <div role="status" className="mb-3 rounded-lg border border-violet/35 bg-[#241d34] px-3 py-2.5">
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -407,12 +487,41 @@ export function MyMarketsSection({
       })}
     </div>
 
-    {sortedResults.length > 0 && <div className="mt-4 border-t border-line pt-4">
+    {(Object.keys(backtestResults ?? {}).length > 0 || Object.keys(backtestResearchResults ?? {}).length > 0) && <div className="mt-4 border-t border-line pt-4">
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-        <h3 className="text-sm font-semibold text-ink">Backtest results</h3>
-        <p className="text-[11px] text-muted">Pass requires newest 30%: ≥30 trades, net &gt; 0, PF ≥ 1.2, DD ≤ 10%, and older 70% profitable. Expires after 30 days or rule/cost change.</p>
+        <div>
+          <h3 className="text-sm font-semibold text-ink">Backtest results</h3>
+          {backtestSummary && (
+            <p className="mt-0.5 text-[11px] text-muted">
+              {backtestSummary.marketsTested} markets · {backtestSummary.strategiesTested} strategies tested · <strong className="text-mint">{backtestSummary.goodStrategies} GOOD</strong>. {backtestSummary.warning}
+            </p>
+          )}
+        </div>
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          {Object.keys(backtestResearchResults ?? {}).length > 0 && (
+            <button type="button" className={btn} onClick={() => setShowResearch((v) => !v)}>
+              {showResearch ? 'Showing: Research only' : 'Showing: Live equity'}
+            </button>
+          )}
+          <select value={verdictFilter} onChange={(e) => setVerdictFilter(e.target.value as 'ALL' | BacktestVerdict)} className="h-9 rounded-lg border border-line bg-canvas px-2 text-xs text-ink">
+            <option value="ALL">All verdicts</option>
+            <option value="GOOD">GOOD</option>
+            <option value="WEAK">WEAK</option>
+            <option value="FAILING">FAILING</option>
+            <option value="CAN'T JUDGE">CAN&apos;T JUDGE</option>
+          </select>
+          <select value={sortBy} onChange={(e) => setSortBy(e.target.value as typeof sortBy)} className="h-9 rounded-lg border border-line bg-canvas px-2 text-xs text-ink">
+            <option value="recent">Sort: Recent</option>
+            <option value="verdict">Sort: Verdict</option>
+            <option value="symbol">Sort: Symbol</option>
+            <option value="net">Sort: Net result</option>
+            <option value="pf">Sort: Profit factor</option>
+            <option value="dd">Sort: Lowest DD</option>
+          </select>
+        </div>
       </div>
       <div className="space-y-3">
+        {sortedResults.length === 0 && <p className="text-xs text-muted">No results match this filter.</p>}
         {sortedResults
           .filter((res) => expandedSymbol === null || expandedSymbol === res.symbol)
           .map((res) => {
@@ -422,6 +531,7 @@ export function MyMarketsSection({
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-display text-sm font-bold text-ink">{res.symbol}</span>
                   {badge && <span className={`rounded border px-1.5 py-0.5 text-[10px] font-bold ${badge.cls}`}>{badge.label}</span>}
+                  {res.isResearch && <span className="rounded border border-amber/30 bg-[#32281f] px-1.5 py-0.5 text-[10px] font-bold text-amber">RESEARCH ONLY</span>}
                   {res.summary && <span className="text-xs text-muted">{res.summary}</span>}
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -592,14 +702,25 @@ export function BacktestComparisonDialog({
           const isRecommended = sid === recommendedId
           const isOlderChoice = sid === selectedId
           const isCurrent = sid === activeStrategyId
-          const hasValidPass = Boolean(s.status === 'PASSED' && s.passed && !result.expired && !s.expired && !s.configChanged)
-          const disabledReason = switchDisabledReason ?? (!hasValidPass ? 'Requires a valid passing backtest' : null)
+          const hasValidPass = Boolean(
+            getEffectiveVerdict(s) === 'GOOD'
+            && !result.isResearch && !s.isResearch
+            && !result.expired && !s.expired && !s.configChanged
+          )
+          const disabledReason = switchDisabledReason ?? (
+            result.isResearch || s.isResearch
+              ? 'Research-equity only'
+              : !hasValidPass
+                ? 'Only GOOD unlocks the bot'
+                : null
+          )
           const badge = backtestBadge(s)
           return <div key={sid} className={`rounded-xl border p-3.5 ${isRecommended ? 'border-mint/40 bg-[#182623]' : 'border-line bg-canvas'}`}>
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
                 <h3 className="font-display text-sm font-bold text-ink">{s.strategyName ?? sid}</h3>
                 {badge && <span className={`rounded border px-1.5 py-0.5 text-[10px] font-bold ${badge.cls}`}>{badge.label}</span>}
+                {s.usedM1 && <span className="rounded border border-line bg-panel px-1.5 py-0.5 text-[10px] font-semibold text-muted">M1 intrabar</span>}
                 {isRecommended && <span className="rounded border border-mint/40 bg-[#1f3b34] px-1.5 py-0.5 text-[10px] font-bold text-mint">Recommended</span>}
                 {isOlderChoice && !isRecommended && <span className="rounded border border-amber/30 bg-[#32281f] px-1.5 py-0.5 text-[10px] font-bold text-amber">Best on older 70%</span>}
               </div>
@@ -617,6 +738,25 @@ export function BacktestComparisonDialog({
                 {!isCurrent && disabledReason && <span className="text-[11px] text-muted">{disabledReason}</span>}
               </div>
             </div>
+            {(s.walkForward || s.stressTest || s.confidence95) && (
+              <div className="mt-2 flex flex-wrap gap-2 text-[11px]">
+                {s.walkForward && (
+                  <span className={`rounded border px-2 py-0.5 ${s.walkForward.majorityProfitable ? 'border-mint/30 text-mint' : 'border-amber/30 text-amber'}`}>
+                    Walk-forward: {s.walkForward.profitablePeriods}/{s.walkForward.activePeriods} profitable
+                  </span>
+                )}
+                {s.stressTest && s.stressTest.netAbs !== null && (
+                  <span className={`rounded border px-2 py-0.5 ${s.stressTest.profitable ? 'border-mint/30 text-mint' : 'border-rose/30 text-rose'}`}>
+                    +50% costs: {s.stressTest.netAbs >= 0 ? '+' : ''}{s.stressTest.netAbs.toFixed(2)}
+                  </span>
+                )}
+                {s.confidence95 && s.confidence95.count > 0 && (
+                  <span className={`rounded border px-2 py-0.5 ${s.confidence95.aboveZero ? 'border-mint/30 text-mint' : 'border-amber/30 text-amber'}`}>
+                    95% CI/trade: [{s.confidence95.low >= 0 ? '+' : ''}{s.confidence95.low.toFixed(2)}, {s.confidence95.high >= 0 ? '+' : ''}{s.confidence95.high.toFixed(2)}]
+                  </span>
+                )}
+              </div>
+            )}
             {s.reasons.length > 0 && <ul className="mt-2 list-disc space-y-0.5 pl-4 text-xs text-amber">
               {s.reasons.map((r) => <li key={r}>{r}</li>)}
             </ul>}

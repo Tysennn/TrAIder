@@ -8,7 +8,7 @@ import { BacktestComparisonDialog, MarketSearchBar, MyMarketsSection } from './m
 import { MarketSwitchConfirmDialog, type MarketSwitchGuards, type SwitchMarketRequest } from './use-market'
 import StrategyChat from './strategy-chat'
 import { useWorkspaceTheme, type Theme } from './workspace-theme'
-import { Mt5Setup, useMt5Connection, useMt5Overview, type BacktestJob, type BacktestResult, type Mt5CatalogItem, type Mt5Market, type Mt5Performance, type MyMarket } from './mt5'
+import { Mt5Setup, useMt5Connection, useMt5Overview, type BacktestJob, type BacktestQueue, type BacktestResult, type BacktestSummary, type Mt5CatalogItem, type Mt5Market, type Mt5Performance, type MyMarket } from './mt5'
 import { actions, demoSignals, isDecision, isPair, markets, pairs, periods, type Decision, type Pair, type Period, type Signal } from '@/lib/forex'
 import type { ScopePair } from '@/lib/knowledge'
 
@@ -466,22 +466,34 @@ export default function HomePage({ displayName }: { displayName?: string }) {
   const [switchBusy, setSwitchBusy] = useState(false)
   const [switchNotice, setSwitchNotice] = useState('')
   const [backtestJob, setBacktestJob] = useState<BacktestJob>({ status: 'idle', progress: 0, stage: '', symbol: null })
+  const [backtestQueueState, setBacktestQueueState] = useState<BacktestQueue | undefined>(undefined)
+  const [backtestSummary, setBacktestSummary] = useState<BacktestSummary | undefined>(undefined)
   const [backtestResults, setBacktestResults] = useState<Record<string, BacktestResult>>({})
+  const [backtestResearchResults, setBacktestResearchResults] = useState<Record<string, BacktestResult>>({})
   const [backtestQueue, setBacktestQueue] = useState<string[]>([])
   const [backtestNotice, setBacktestNotice] = useState('')
+  const [researchEquityInput, setResearchEquityInput] = useState('')
   const [compareResult, setCompareResult] = useState<BacktestResult | null>(null)
   const [strategyBusy, setStrategyBusy] = useState(false)
+
+  function parsedResearchEquity(): number | undefined {
+    const val = Number(researchEquityInput)
+    return Number.isFinite(val) && val > 0 ? val : undefined
+  }
 
   const refreshBacktestStatus = useCallback(async (signal?: AbortSignal) => {
     if (!connected) return null
     try {
       const data = await mt5.getBacktestStatus(signal)
       setBacktestJob(data.job)
+      setBacktestQueueState(data.queue)
+      setBacktestSummary(data.summary)
       setBacktestResults(data.results)
+      setBacktestResearchResults(data.researchResults ?? {})
       return data
     } catch (err) {
       if (err instanceof Error && err.message === 'UPDATE_BRIDGE_REQUIRED') {
-        setBacktestNotice('Update your bridge to v2.5.0 to run market backtests.')
+        setBacktestNotice('Update your bridge to v2.8.0 to run market backtests.')
       }
       return null
     }
@@ -490,7 +502,10 @@ export default function HomePage({ displayName }: { displayName?: string }) {
   useEffect(() => {
     if (!connected) {
       setBacktestJob({ status: 'idle', progress: 0, stage: '', symbol: null })
+      setBacktestQueueState(undefined)
+      setBacktestSummary(undefined)
       setBacktestResults({})
+      setBacktestResearchResults({})
       setBacktestQueue([])
       return
     }
@@ -500,12 +515,12 @@ export default function HomePage({ displayName }: { displayName?: string }) {
   }, [connected, refreshBacktestStatus])
 
   useEffect(() => {
-    if (!connected || backtestJob.status !== 'running') return
+    if (!connected || (backtestJob.status !== 'running' && backtestQueueState?.status !== 'running')) return
     const controller = new AbortController()
     const timer = window.setInterval(() => {
       void refreshBacktestStatus(controller.signal).then((data) => {
         if (data && data.job.status === 'completed') {
-          if (data.job.result && backtestQueue.length === 0) {
+          if (data.job.result && backtestQueue.length === 0 && data.queue?.status !== 'running') {
             setCompareResult(data.job.result)
           }
           void desk.refresh(AbortSignal.timeout(10000))
@@ -518,13 +533,13 @@ export default function HomePage({ displayName }: { displayName?: string }) {
       controller.abort()
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connected, backtestJob.status, refreshBacktestStatus])
+  }, [connected, backtestJob.status, backtestQueueState?.status, refreshBacktestStatus])
 
   async function runSingleBacktest(symbol: string) {
     if (!connected) return
     setBacktestNotice('')
     try {
-      const res = await mt5.startMarketBacktest(symbol)
+      const res = await mt5.startMarketBacktest(symbol, parsedResearchEquity())
       if (res.status === 'started') {
         setBacktestJob({ jobId: res.jobId, symbol, status: 'running', progress: 2, stage: 'Starting…' })
         return
@@ -532,6 +547,47 @@ export default function HomePage({ displayName }: { displayName?: string }) {
       setBacktestNotice(res.message || `Could not start backtest (${res.status}).`)
     } catch (error) {
       setBacktestNotice(error instanceof Error ? error.message : 'Failed to start backtest.')
+    }
+  }
+
+  async function runBacktestAllBroker() {
+    if (!connected) return
+    setBacktestQueue([])
+    setBacktestNotice('')
+    try {
+      const res = await mt5.startAllMarketsBacktest(parsedResearchEquity())
+      if (res.status === 'started') {
+        setBacktestQueueState(res.queue)
+        setBacktestJob({ symbol: 'Queue', status: 'running', progress: 2, stage: `Queued ${res.total ?? 0} MT5 symbols` })
+        await refreshBacktestStatus()
+        return
+      }
+      setBacktestNotice(res.message || `Could not start all-markets backtest (${res.status}).`)
+    } catch (error) {
+      setBacktestNotice(error instanceof Error ? error.message : 'Failed to start all-markets backtest.')
+    }
+  }
+
+  async function handlePauseQueue() {
+    try {
+      await mt5.pauseBacktestQueue()
+      await refreshBacktestStatus()
+    } catch (error) {
+      setBacktestNotice(error instanceof Error ? error.message : 'Failed to pause queue.')
+    }
+  }
+
+  async function handleResumeQueue() {
+    try {
+      const res = await mt5.resumeBacktestQueue()
+      if (res.status === 'resumed') {
+        setBacktestQueueState(res.queue)
+        await refreshBacktestStatus()
+      } else {
+        setBacktestNotice(res.message || `Could not resume queue (${res.status}).`)
+      }
+    } catch (error) {
+      setBacktestNotice(error instanceof Error ? error.message : 'Failed to resume queue.')
     }
   }
 
@@ -820,15 +876,23 @@ export default function HomePage({ displayName }: { displayName?: string }) {
             unavailableSymbols={unavailableSymbols}
             recommendations={desk.recs?.markets}
             backtestJob={backtestJob}
+            backtestQueue={backtestQueueState}
+            backtestSummary={backtestSummary}
             backtestResults={backtestResults}
+            backtestResearchResults={backtestResearchResults}
             backtestQueueRemaining={backtestQueue.length}
             backtestNotice={backtestNotice}
+            researchEquityInput={researchEquityInput}
+            onResearchEquityChange={setResearchEquityInput}
             switchGuards={switchGuards}
             onRemoveMarket={removeMarket}
             onOpenOnTrade={(sym) => { choosePair(sym); changeView('Trade') }}
             onRequestSwitch={setSwitchRequest}
             onRunBacktest={(sym) => { setBacktestQueue([]); void runSingleBacktest(sym) }}
             onRunBacktestAll={runBacktestAll}
+            onRunBacktestAllBroker={() => void runBacktestAllBroker()}
+            onPauseQueue={() => void handlePauseQueue()}
+            onResumeQueue={() => void handleResumeQueue()}
             onCancelBacktest={() => void handleCancelBacktest()}
             onCompareResult={(res) => setCompareResult(res)}
           />
