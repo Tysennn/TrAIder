@@ -164,6 +164,7 @@ export interface Config {
     'market-stats': MarketStat;
     'market-patterns': MarketPattern;
     'trading-strategies': TradingStrategy;
+    'chat-rate-limits': ChatRateLimit;
     'payload-kv': PayloadKv;
     'payload-locked-documents': PayloadLockedDocument;
     'payload-preferences': PayloadPreference;
@@ -180,6 +181,7 @@ export interface Config {
     'market-stats': MarketStatsSelect<false> | MarketStatsSelect<true>;
     'market-patterns': MarketPatternsSelect<false> | MarketPatternsSelect<true>;
     'trading-strategies': TradingStrategiesSelect<false> | TradingStrategiesSelect<true>;
+    'chat-rate-limits': ChatRateLimitsSelect<false> | ChatRateLimitsSelect<true>;
     'payload-kv': PayloadKvSelect<false> | PayloadKvSelect<true>;
     'payload-locked-documents': PayloadLockedDocumentsSelect<false> | PayloadLockedDocumentsSelect<true>;
     'payload-preferences': PayloadPreferencesSelect<false> | PayloadPreferencesSelect<true>;
@@ -476,6 +478,26 @@ export interface TradingStrategy {
 }
 /**
  * This interface was referenced by `Config`'s JSON-Schema
+ * via the `definition` "chat-rate-limits".
+ */
+export interface ChatRateLimit {
+  id: number;
+  userKey: string;
+  windowStart: number;
+  count: number;
+  createdBy?: {
+    relationTo: 'admins';
+    value: number | Admin;
+  } | null;
+  updatedBy?: {
+    relationTo: 'admins';
+    value: number | Admin;
+  } | null;
+  updatedAt: string;
+  createdAt: string;
+}
+/**
+ * This interface was referenced by `Config`'s JSON-Schema
  * via the `definition` "payload-kv".
  */
 export interface PayloadKv {
@@ -529,6 +551,10 @@ export interface PayloadLockedDocument {
     | ({
         relationTo: 'trading-strategies';
         value: number | TradingStrategy;
+      } | null)
+    | ({
+        relationTo: 'chat-rate-limits';
+        value: number | ChatRateLimit;
       } | null);
   globalSlug?: string | null;
   user: {
@@ -757,6 +783,19 @@ export interface TradingStrategiesSelect<T extends boolean = true> {
   rules?: T;
   riskRules?: T;
   conversationNote?: T;
+  createdBy?: T;
+  updatedBy?: T;
+  updatedAt?: T;
+  createdAt?: T;
+}
+/**
+ * This interface was referenced by `Config`'s JSON-Schema
+ * via the `definition` "chat-rate-limits_select".
+ */
+export interface ChatRateLimitsSelect<T extends boolean = true> {
+  userKey?: T;
+  windowStart?: T;
+  count?: T;
   createdBy?: T;
   updatedBy?: T;
   updatedAt?: T;

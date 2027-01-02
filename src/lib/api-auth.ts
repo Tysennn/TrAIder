@@ -16,17 +16,17 @@ export async function requireAdmin(request: Request): Promise<{ payload: Payload
   return { payload }
 }
 
-export async function requireLogin(request: Request): Promise<{ payload: Payload } | Response> {
+export async function requireLogin(request: Request): Promise<{ payload: Payload; userId: string } | Response> {
   const payload = await getPayload({ config })
   const { user: payloadUser } = await payload.auth({ headers: request.headers })
   if (payloadUser) {
-    return { payload }
+    return { payload, userId: `payload:${String(payloadUser.id)}` }
   }
   try {
     const auth = await supabaseAuth()
     const { data: { user } } = await auth.auth.getUser()
     if (user) {
-      return { payload }
+      return { payload, userId: `supabase:${user.id}` }
     }
   } catch {
     // Fall through to 401.

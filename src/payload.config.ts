@@ -13,6 +13,7 @@ import { ForexSignals } from './collections/ForexSignals'
 import { MarketStats } from './collections/MarketStats'
 import { MarketPatterns } from './collections/MarketPatterns'
 import { TradingStrategies } from './collections/TradingStrategies'
+import { ChatRateLimits } from './collections/ChatRateLimits'
 import { forexTools } from './lib/forex-server'
 
 const filename = fileURLToPath(import.meta.url)
@@ -44,7 +45,7 @@ export default buildConfig({
     fallbackLanguage: 'en',
     supportedLanguages: { 'en': adminLanguage },
   },
-  collections: [Admins, Media, Folders, Tags, ForexSignals, MarketStats, MarketPatterns, TradingStrategies],
+  collections: [Admins, Media, Folders, Tags, ForexSignals, MarketStats, MarketPatterns, TradingStrategies, ChatRateLimits],
   typescript: {
     outputFile: path.resolve(dirname, 'payload-types.ts'),
   },

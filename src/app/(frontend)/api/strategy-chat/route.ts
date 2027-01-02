@@ -16,6 +16,55 @@ import {
 
 type ChatMessage = { role: 'user' | 'assistant'; content: string }
 const headers = { 'Cache-Control': 'no-store' }
+const RATE_LIMIT_MAX = 20
+const RATE_LIMIT_WINDOW_MS = 60 * 60 * 1000
+const MAX_BODY_BYTES = 64 * 1024
+const MAX_HISTORY_MESSAGES = 20
+const MAX_MESSAGE_CHARS = 2000
+
+async function checkRateLimit(
+  payload: Awaited<ReturnType<typeof requireLogin>> extends infer T ? (T extends { payload: infer P } ? P : never) : never,
+  userKey: string,
+): Promise<{ allowed: boolean; retryAfterSeconds: number; remaining: number }> {
+  const now = Date.now()
+  const existing = await payload.find({
+    collection: 'chat-rate-limits',
+    where: { userKey: { equals: userKey } },
+    limit: 1,
+    overrideAccess: true,
+  })
+  const doc = existing.docs[0] as { id: string | number; windowStart: number; count: number } | undefined
+  if (!doc) {
+    await payload.create({
+      collection: 'chat-rate-limits',
+      data: { userKey, windowStart: now, count: 1 },
+      overrideAccess: true,
+    })
+    return { allowed: true, retryAfterSeconds: 0, remaining: RATE_LIMIT_MAX - 1 }
+  }
+  const elapsed = now - Number(doc.windowStart)
+  if (elapsed >= RATE_LIMIT_WINDOW_MS) {
+    await payload.update({
+      collection: 'chat-rate-limits',
+      id: doc.id,
+      data: { windowStart: now, count: 1 },
+      overrideAccess: true,
+    })
+    return { allowed: true, retryAfterSeconds: 0, remaining: RATE_LIMIT_MAX - 1 }
+  }
+  if (Number(doc.count) >= RATE_LIMIT_MAX) {
+    const retryAfterSeconds = Math.max(1, Math.ceil((RATE_LIMIT_WINDOW_MS - elapsed) / 1000))
+    return { allowed: false, retryAfterSeconds, remaining: 0 }
+  }
+  const nextCount = Number(doc.count) + 1
+  await payload.update({
+    collection: 'chat-rate-limits',
+    id: doc.id,
+    data: { count: nextCount },
+    overrideAccess: true,
+  })
+  return { allowed: true, retryAfterSeconds: 0, remaining: Math.max(0, RATE_LIMIT_MAX - nextCount) }
+}
 
 function detectPair(text: string, fallback: ScopePair): ScopePair {
   const upper = text.toUpperCase()
@@ -168,14 +217,29 @@ export async function POST(request: Request) {
   try {
     const auth = await requireLogin(request)
     if (auth instanceof Response) return auth
-    const { payload } = auth
-    const body = await request.json() as { messages?: unknown; pair?: unknown; timeframe?: unknown }
+    const { payload, userId } = auth
+
+    const rawText = await request.text()
+    if (new TextEncoder().encode(rawText).length > MAX_BODY_BYTES) {
+      return Response.json({ error: 'Request payload is too large (max 64 KB).' }, { status: 413, headers })
+    }
+
+    const limit = await checkRateLimit(payload, userId)
+    if (!limit.allowed) {
+      return Response.json(
+        { error: `Rate limit reached (${RATE_LIMIT_MAX} requests per hour). Try again in ${Math.ceil(limit.retryAfterSeconds / 60)} minute(s).` },
+        { status: 429, headers: { ...headers, 'Retry-After': String(limit.retryAfterSeconds) } },
+      )
+    }
+
+    const body = JSON.parse(rawText) as { messages?: unknown; pair?: unknown; timeframe?: unknown }
     const messages = Array.isArray(body.messages)
       ? body.messages
           .filter((item): item is ChatMessage =>
             Boolean(item && typeof item === 'object' && (item.role === 'user' || item.role === 'assistant') && typeof item.content === 'string'),
           )
-          .map((item) => ({ role: item.role, content: item.content.slice(0, 4000) }))
+          .slice(-MAX_HISTORY_MESSAGES)
+          .map((item) => ({ role: item.role, content: item.content.slice(0, MAX_MESSAGE_CHARS) }))
       : []
 
     if (!messages.length) {
