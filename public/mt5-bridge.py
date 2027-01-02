@@ -25,7 +25,7 @@ HOST = "127.0.0.1"
 PORT = 8765
 MCP_PATH = "/mcp"
 PAIR_PATH = "/pair"
-BRIDGE_VERSION = "2.7.0"
+BRIDGE_VERSION = "2.7.1"
 MAX_UPDATE_BODY_BYTES = 512 * 1024
 MAX_PAIR_BODY_BYTES = 256
 PAIR_TIMEOUT_SECONDS = 60.0
@@ -2658,6 +2658,11 @@ def run_all_strategies_backtest(
         top_status = "PASSED"
         top_passed = True
         top_reasons: list[str] = []
+    elif all(s.get("older") is None for s in strategies.values()):
+        summary = "Backtest data could not be read or is insufficient — nothing was tested."
+        top_status = "NOT_ENOUGH_DATA"
+        top_passed = False
+        top_reasons = ["No strategy could be tested because required MT5 history was unavailable."]
     else:
         summary = "No recommended strategy. Do not run the bot on this market."
         top_status = (
@@ -2706,12 +2711,20 @@ def _diagnose_history_issue(
     span_days: int,
     terminal_connected: bool,
     max_bars: int | None,
+    last_error: Any = None,
+    read_failed: bool = False,
 ) -> tuple[str | None, str | None]:
     """Return (issue, fix) when history is missing or shorter than ~3 years. Never modifies MT5."""
     if not terminal_connected:
         return (
             "MT5 terminal is disconnected.",
             "Open MetaTrader 5, check your internet connection, and sign in to your Exness account.",
+        )
+    if bar_count == 0 and (read_failed or last_error is not None):
+        err_text = f" (MT5 last_error: {last_error})" if last_error is not None else ""
+        return (
+            f"{timeframe} data could not be read from MT5{err_text}.",
+            "Keep MetaTrader 5 open and signed in, make sure the symbol is visible in Market Watch, and retry the backtest.",
         )
     if max_bars is not None and max_bars > 0:
         target = RECOMMENDED_MAX_BARS if timeframe == "M15" else max(min_required, 30000 if timeframe == "H1" else 8000)
@@ -2740,6 +2753,8 @@ def _build_timeframe_coverage(
     min_required: int,
     terminal_connected: bool,
     max_bars: int | None,
+    last_error: Any = None,
+    read_failed: bool = False,
 ) -> dict[str, Any]:
     count = len(bars)
     if count > 0:
@@ -2760,6 +2775,8 @@ def _build_timeframe_coverage(
         span_days=span_days,
         terminal_connected=terminal_connected,
         max_bars=max_bars,
+        last_error=last_error,
+        read_failed=read_failed,
     )
     return {
         "timeframe": timeframe,
@@ -2771,6 +2788,7 @@ def _build_timeframe_coverage(
         "sufficient": count >= min_required,
         "issue": issue,
         "fix": fix,
+        "lastError": str(last_error) if last_error is not None else None,
     }
 
 
@@ -2787,11 +2805,19 @@ def _fetch_timeframe_history(
     include_spread: bool,
     cancel_event: threading.Event,
     deadline: float,
+    login: str | None = None,
+    server: str | None = None,
     retry_wait: float = HISTORY_RETRY_WAIT_SECONDS,
     max_retries: int = HISTORY_CHUNK_MAX_RETRIES,
     progress_cb: Callable[[float], None] | None = None,
-) -> list[dict[str, Any]]:
-    """Fetch history in newest-first chunks with retries so MT5 downloads background bars without freezing."""
+    return_meta: bool = False,
+):
+    """Fetch history in newest-first chunks with retries.
+
+    When login and server are provided, each chunk/retry initializes MT5, verifies
+    the same account and server, fetches, and shuts down inside terminal_lock.
+    Retry waits always happen outside terminal_lock.
+    """
     bars_by_time: dict[int, dict[str, Any]] = {}
     windows: list[tuple[datetime, datetime]] = []
     cursor_end = end_dt
@@ -2800,17 +2826,50 @@ def _fetch_timeframe_history(
         windows.append((cursor_start, cursor_end))
         cursor_end = cursor_start
 
+    last_error: Any = None
+    saw_none = False
+    account_error: str | None = None
     total_chunks = max(1, len(windows))
     for idx, (win_start, win_end) in enumerate(windows):
-        if cancel_event.is_set() or time.monotonic() >= deadline:
+        if cancel_event.is_set() or time.monotonic() >= deadline or account_error is not None:
             break
         prev_count = -1
         best_chunk: list[dict[str, Any]] = []
         for attempt in range(max_retries):
             if cancel_event.is_set() or time.monotonic() >= deadline:
                 break
+            chunk_error: Any = None
+            raw = None
             with terminal_lock:
-                raw = mt5.copy_rates_range(symbol, timeframe, win_start, win_end)
+                if login is not None and server is not None:
+                    def read_chunk(_account):
+                        info = mt5.symbol_info(symbol)
+                        if info is not None and not getattr(info, "visible", True):
+                            mt5.symbol_select(symbol, True)
+                        data = mt5.copy_rates_range(symbol, timeframe, win_start, win_end)
+                        err = mt5.last_error() if data is None and hasattr(mt5, "last_error") else None
+                        return {"raw": data, "lastError": err}
+
+                    res = verify_account(mt5, login, server, read_chunk)
+                    if not isinstance(res, dict) or "raw" not in res:
+                        status = res.get("status") if isinstance(res, dict) else "account_unverified"
+                        msg = res.get("message") if isinstance(res, dict) else None
+                        if status == "account_mismatch":
+                            account_error = "MT5 account or server changed during history download. Backtest stopped."
+                        else:
+                            account_error = msg or f"MT5 verification failed during history download ({status})."
+                        break
+                    raw = res["raw"]
+                    chunk_error = res["lastError"]
+                else:
+                    raw = mt5.copy_rates_range(symbol, timeframe, win_start, win_end)
+                    if raw is None and hasattr(mt5, "last_error"):
+                        chunk_error = mt5.last_error()
+
+            if raw is None:
+                saw_none = True
+                if chunk_error is not None:
+                    last_error = chunk_error
             chunk_len = 0 if raw is None else len(raw)
             if chunk_len > len(best_chunk):
                 if include_spread:
@@ -2848,7 +2907,10 @@ def _fetch_timeframe_history(
         if progress_cb is not None:
             progress_cb((idx + 1) / total_chunks)
 
-    return [bars_by_time[t] for t in sorted(bars_by_time)]
+    bars = [bars_by_time[t] for t in sorted(bars_by_time)]
+    if return_meta:
+        return bars, {"readFailed": saw_none, "lastError": last_error, "accountError": account_error}
+    return bars
 
 
 class _BacktestManager:
@@ -3023,12 +3085,15 @@ class _BacktestManager:
                 default_spread=default_spread,
                 cancel_event=cancel_event,
                 deadline=deadline,
+                login=login,
+                server=server,
                 retry_wait=self._history_retry_wait,
                 max_retries=self._history_max_retries,
+                return_meta=True,
             )
 
             self._update_progress(job_id, 4.0, "Downloading H4 history")
-            h4_bars = _fetch_timeframe_history(
+            h4_bars, h4_meta = _fetch_timeframe_history(
                 self._mt5, self._terminal_lock,
                 timeframe=getattr(self._mt5, "TIMEFRAME_H4", 16388),
                 start_dt=base_start - timedelta(days=BACKTEST_H4_WARMUP_DAYS),
@@ -3036,8 +3101,14 @@ class _BacktestManager:
                 progress_cb=lambda f: self._update_progress(job_id, 4.0 + f * 10.0, "Downloading H4 history"),
                 **common_fetch,
             )
+            if h4_meta["accountError"]:
+                with self._lock:
+                    if self._job.get("jobId") == job_id:
+                        self._job.update({"status": "failed", "error": h4_meta["accountError"], "stage": "Failed", "finishedAt": int(self._now_fn())})
+                return
+
             self._update_progress(job_id, 14.0, "Downloading H1 history")
-            h1_bars = _fetch_timeframe_history(
+            h1_bars, h1_meta = _fetch_timeframe_history(
                 self._mt5, self._terminal_lock,
                 timeframe=getattr(self._mt5, "TIMEFRAME_H1", 16385),
                 start_dt=base_start - timedelta(days=BACKTEST_H1_WARMUP_DAYS),
@@ -3045,8 +3116,14 @@ class _BacktestManager:
                 progress_cb=lambda f: self._update_progress(job_id, 14.0 + f * 14.0, "Downloading H1 history"),
                 **common_fetch,
             )
+            if h1_meta["accountError"]:
+                with self._lock:
+                    if self._job.get("jobId") == job_id:
+                        self._job.update({"status": "failed", "error": h1_meta["accountError"], "stage": "Failed", "finishedAt": int(self._now_fn())})
+                return
+
             self._update_progress(job_id, 28.0, "Downloading M15 history")
-            m15_bars = _fetch_timeframe_history(
+            m15_bars, m15_meta = _fetch_timeframe_history(
                 self._mt5, self._terminal_lock,
                 timeframe=getattr(self._mt5, "TIMEFRAME_M15", 15),
                 start_dt=base_start - timedelta(days=BACKTEST_M15_WARMUP_DAYS),
@@ -3054,6 +3131,11 @@ class _BacktestManager:
                 progress_cb=lambda f: self._update_progress(job_id, 28.0 + f * 17.0, "Downloading M15 history"),
                 **common_fetch,
             )
+            if m15_meta["accountError"]:
+                with self._lock:
+                    if self._job.get("jobId") == job_id:
+                        self._job.update({"status": "failed", "error": m15_meta["accountError"], "stage": "Failed", "finishedAt": int(self._now_fn())})
+                return
 
             if cancel_event.is_set():
                 with self._lock:
@@ -3065,16 +3147,35 @@ class _BacktestManager:
                 "M15": _build_timeframe_coverage(
                     timeframe="M15", bars=m15_bars, min_required=BACKTEST_MIN_M15_BARS,
                     terminal_connected=meta["terminalConnected"], max_bars=meta["maxBars"],
+                    last_error=m15_meta["lastError"], read_failed=m15_meta["readFailed"],
                 ),
                 "H1": _build_timeframe_coverage(
                     timeframe="H1", bars=h1_bars, min_required=BACKTEST_MIN_H1_BARS,
                     terminal_connected=meta["terminalConnected"], max_bars=meta["maxBars"],
+                    last_error=h1_meta["lastError"], read_failed=h1_meta["readFailed"],
                 ),
                 "H4": _build_timeframe_coverage(
                     timeframe="H4", bars=h4_bars, min_required=H4_EMA_SLOW + 10,
                     terminal_connected=meta["terminalConnected"], max_bars=meta["maxBars"],
+                    last_error=h4_meta["lastError"], read_failed=h4_meta["readFailed"],
                 ),
             }
+            if not h1_bars and not h4_bars and not m15_bars:
+                last_errs = [
+                    f"{tf}: {cov['lastError']}"
+                    for tf, cov in coverage.items()
+                    if cov.get("lastError")
+                ]
+                detail = f" ({'; '.join(last_errs)})" if last_errs else ""
+                with self._lock:
+                    if self._job.get("jobId") == job_id:
+                        self._job.update({
+                            "status": "failed",
+                            "error": f"MT5 history data could not be read for {symbol}{detail}. Nothing was tested.",
+                            "stage": "Failed",
+                            "finishedAt": int(self._now_fn()),
+                        })
+                return
             fetched = {
                 "info": meta["info"],
                 "equity": meta["equity"],

@@ -592,6 +592,8 @@ export function BacktestComparisonDialog({
           const isRecommended = sid === recommendedId
           const isOlderChoice = sid === selectedId
           const isCurrent = sid === activeStrategyId
+          const hasValidPass = Boolean(s.status === 'PASSED' && s.passed && !result.expired && !s.expired && !s.configChanged)
+          const disabledReason = switchDisabledReason ?? (!hasValidPass ? 'Requires a valid passing backtest' : null)
           const badge = backtestBadge(s)
           return <div key={sid} className={`rounded-xl border p-3.5 ${isRecommended ? 'border-mint/40 bg-[#182623]' : 'border-line bg-canvas'}`}>
             <div className="flex flex-wrap items-start justify-between gap-2">
@@ -607,12 +609,12 @@ export function BacktestComparisonDialog({
                 ) : (
                   <button
                     type="button"
-                    disabled={Boolean(switchDisabledReason)}
+                    disabled={Boolean(disabledReason)}
                     className={btn}
                     onClick={() => setConfirmStrategyId(sid)}
                   >Use this strategy</button>
                 )}
-                {!isCurrent && switchDisabledReason && <span className="text-[11px] text-muted">{switchDisabledReason}</span>}
+                {!isCurrent && disabledReason && <span className="text-[11px] text-muted">{disabledReason}</span>}
               </div>
             </div>
             {s.reasons.length > 0 && <ul className="mt-2 list-disc space-y-0.5 pl-4 text-xs text-amber">

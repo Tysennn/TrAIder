@@ -1447,8 +1447,8 @@ class SharedSpreadRuleTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_bridge_version_bumped_to_2_7_0(self):
-        self.assertEqual(bridge["BRIDGE_VERSION"], "2.7.0")
+    def test_bridge_version_bumped_to_2_7_1(self):
+        self.assertEqual(bridge["BRIDGE_VERSION"], "2.7.1")
 
     def test_check_spread_allowed_helper_rules(self):
         fn = bridge["_check_spread_allowed"]
@@ -2037,6 +2037,157 @@ class HistoryCollectionTests(unittest.TestCase):
         self.assertIn("H1", res["dataCoverage"])
         self.assertIn("H4", res["dataCoverage"])
         self.assertIn("Max bars in chart", res["dataCoverage"]["M15"]["issue"])
+
+    def test_backtest_initializes_per_chunk_when_shutdown_clears_connection(self):
+        import time as _time
+
+        class ShutdownAwareMt5(FakeMt5):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self._connected = False
+                self._err = (0, "OK")
+                self.init_calls = 0
+
+            def initialize(self, timeout=10000):
+                self._connected = True
+                self.init_calls += 1
+                return True
+
+            def shutdown(self):
+                self._connected = False
+
+            def last_error(self):
+                return self._err
+
+            def copy_rates_range(self, _sym, _tf, ws, we):
+                if not self._connected:
+                    self._err = (-10004, "No IPC connection")
+                    return None
+                base = int(ws.timestamp())
+                return [
+                    {"time": base + i * 3600, "open": 1.1, "high": 1.101, "low": 1.099, "close": 1.1, "spread": 8}
+                    for i in range(5)
+                ]
+
+        mt5 = ShutdownAwareMt5(equity=10000.0)
+        app = bridge["create_bridge"](
+            mt5, ORIGIN, allow_demo_trading=True,
+            store_path=self.store, demo_state_path=self.demo_state, backtest_store_path=self.bt_store,
+            news_provider=lambda now: {"updatedAt": now, "events": []},
+            history_retry_wait=0.0,
+            history_max_retries=2,
+            now_fn=lambda: self.now,
+        )
+        started = call_mcp_tool(app, "start_market_backtest", {"login": self.LOGIN, "server": self.SERVER, "symbol": "EURUSDm"})
+        self.assertEqual(started["status"], "started")
+
+        deadline = _time.time() + 10.0
+        snap = None
+        while _time.time() < deadline:
+            snap = call_mcp_tool(app, "get_backtest_status", {"login": self.LOGIN, "server": self.SERVER})
+            if snap["job"]["status"] != "running":
+                break
+            _time.sleep(0.05)
+
+        self.assertEqual(snap["job"]["status"], "completed")
+        cov = snap["results"]["EURUSDm"]["dataCoverage"]
+        # Before the fix, every timeframe returned 0 bars because MT5 was already shut down.
+        self.assertGreater(cov["M15"]["barCount"], 0)
+        self.assertGreater(cov["H1"]["barCount"], 0)
+        self.assertGreater(cov["H4"]["barCount"], 0)
+        # Re-initialized once for prepare + each chunk fetch, and always left shut down.
+        self.assertGreater(mt5.init_calls, 3)
+        self.assertFalse(mt5._connected)
+
+    def test_backtest_reports_last_error_when_data_unreadable(self):
+        import time as _time
+
+        class UnreadableMt5(FakeMt5):
+            def last_error(self):
+                return (-10001, "History unreachable")
+
+            def copy_rates_range(self, *_args):
+                return None
+
+        mt5 = UnreadableMt5(equity=10000.0)
+        app = bridge["create_bridge"](
+            mt5, ORIGIN, allow_demo_trading=True,
+            store_path=self.store, demo_state_path=self.demo_state, backtest_store_path=self.bt_store,
+            news_provider=lambda now: {"updatedAt": now, "events": []},
+            history_retry_wait=0.0,
+            history_max_retries=2,
+            now_fn=lambda: self.now,
+        )
+        call_mcp_tool(app, "start_market_backtest", {"login": self.LOGIN, "server": self.SERVER, "symbol": "EURUSDm"})
+
+        deadline = _time.time() + 10.0
+        snap = None
+        while _time.time() < deadline:
+            snap = call_mcp_tool(app, "get_backtest_status", {"login": self.LOGIN, "server": self.SERVER})
+            if snap["job"]["status"] != "running":
+                break
+            _time.sleep(0.05)
+
+        self.assertEqual(snap["job"]["status"], "failed")
+        err = snap["job"]["error"]
+        self.assertIn("could not be read", err.lower())
+        self.assertIn("History unreachable", err)
+        self.assertNotIn("broker history too short", err.lower())
+        self.assertNotIn("profitable", err.lower())
+
+        # Also verify the diagnostic helper itself does not say "broker history too short" on read failure.
+        issue, _fix = bridge["_diagnose_history_issue"](
+            timeframe="H1", bar_count=0, min_required=1000, span_days=0,
+            terminal_connected=True, max_bars=100000,
+            last_error=(-10001, "History unreachable"), read_failed=True,
+        )
+        self.assertIn("could not be read", issue.lower())
+        self.assertIn("History unreachable", issue)
+
+    def test_backtest_stops_if_account_changes_mid_download(self):
+        import time as _time
+
+        class SwitchingMt5(FakeMt5):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.switched = False
+
+            def account_info(self):
+                return Row(
+                    login=99999999 if self.switched else 12345678, server="Exness-MT5Trial",
+                    company="Exness Technologies Ltd", trade_mode=self.trade_mode,
+                    currency="USD", currency_digits=2, equity=self.equity, balance=self.balance,
+                )
+
+            def copy_rates_range(self, _sym, _tf, ws, _we):
+                self.switched = True
+                base = int(ws.timestamp())
+                return [
+                    {"time": base + i * 3600, "open": 1.1, "high": 1.101, "low": 1.099, "close": 1.1, "spread": 8}
+                    for i in range(3)
+                ]
+
+        mt5 = SwitchingMt5(equity=10000.0)
+        app = bridge["create_bridge"](
+            mt5, ORIGIN, allow_demo_trading=True,
+            store_path=self.store, demo_state_path=self.demo_state, backtest_store_path=self.bt_store,
+            news_provider=lambda now: {"updatedAt": now, "events": []},
+            history_retry_wait=0.0,
+            history_max_retries=2,
+            now_fn=lambda: self.now,
+        )
+        call_mcp_tool(app, "start_market_backtest", {"login": self.LOGIN, "server": self.SERVER, "symbol": "EURUSDm"})
+
+        deadline = _time.time() + 10.0
+        snap = None
+        while _time.time() < deadline:
+            snap = call_mcp_tool(app, "get_backtest_status", {"login": self.LOGIN, "server": self.SERVER})
+            if snap["job"]["status"] != "running":
+                break
+            _time.sleep(0.05)
+
+        self.assertEqual(snap["job"]["status"], "failed")
+        self.assertIn("changed", snap["job"]["error"].lower())
 
 
 if __name__ == "__main__":
