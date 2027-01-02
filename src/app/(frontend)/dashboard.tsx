@@ -898,6 +898,34 @@ export default function HomePage({ displayName }: { displayName?: string }) {
       <div className="grid min-w-0 gap-5 lg:grid-cols-[152px_minmax(0,1fr)] lg:gap-8 xl:gap-10">
         <Sidebar view={view} setView={changeView} connected={connected}/>
         <main ref={main} tabIndex={-1} className="min-w-0 pb-8 outline-none [--color-canvas:#242220] [--color-panel:var(--color-terminal)] [--color-line:var(--color-terminal-line)] [--color-muted:var(--color-terminal-muted)]">
+        <section
+          aria-label="Workspace status"
+          className="mb-4 flex flex-wrap items-center justify-between gap-x-4 gap-y-2 rounded-xl border border-(--workspace-line) bg-(--workspace-surface) px-3.5 py-2.5 text-xs text-(--workspace-ink)"
+        >
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+            <span className="inline-flex items-center gap-1.5 font-semibold">
+              <span className={`size-2 shrink-0 rounded-full ${connected ? 'bg-[#198765]' : 'bg-[#b7791f]'}`} aria-hidden="true"/>
+              MT5: <span className="font-mono font-normal text-(--workspace-muted)">{connected ? (account?.mode === 'real' ? 'Connected (Real)' : 'Connected (Demo)') : 'Disconnected'}</span>
+            </span>
+            <span className="inline-flex items-center gap-1.5 font-semibold">
+              Bridge: <span className="font-mono font-normal text-(--workspace-muted)">{connected && mt5.bridgeStatus.runningVersion ? `v${mt5.bridgeStatus.runningVersion}` : connected ? 'Checking…' : '—'}</span>
+              {connected && (mt5.bridgeStatus.state === 'outdated' || mt5.bridgeStatus.state === 'legacy') && (
+                <button type="button" onClick={() => changeView('MCP Connector')} className="rounded border border-[#b7791f]/40 bg-[#b7791f]/15 px-1.5 py-0.5 text-[11px] font-bold text-[#9a5c00] hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-workspace-violet dark:text-amber">Update</button>
+              )}
+            </span>
+            <span className="inline-flex items-center gap-1.5 font-semibold">
+              Bot: <span className="font-mono font-normal text-(--workspace-muted)">{connected ? (desk.state?.bot.running ? 'Running' : 'Stopped') : 'Stopped'}</span>
+            </span>
+            <span className="inline-flex items-center gap-1.5 font-semibold">
+              Strategy: <span className="font-mono font-normal text-(--workspace-muted)">{connected && desk.state?.activeStrategyName ? desk.state.activeStrategyName : 'Trend Breakout'}</span>
+            </span>
+          </div>
+          {!connected && (
+            <button type="button" onClick={() => changeView('MCP Connector')} className="font-semibold text-workspace-violet underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-workspace-violet">
+              Connect MT5 →
+            </button>
+          )}
+        </section>
         {view === 'Trade' ? <h1 className="sr-only">Trade</h1> : <div className="mb-5 flex flex-wrap items-end justify-between gap-3">
           <div><h1 className="font-display text-3xl font-bold tracking-tight sm:text-4xl">{view}</h1><p className="mt-1.5 text-sm leading-relaxed text-(--workspace-muted)">{description[view]}</p></div>
           {view === 'Decision Log' && <div className="flex flex-wrap gap-2">
