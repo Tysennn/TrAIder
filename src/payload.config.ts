@@ -1,4 +1,5 @@
 import path from 'path'
+import { postgresAdapter } from '@payloadcms/db-postgres'
 import { sqliteAdapter } from '@payloadcms/db-sqlite'
 import { mcpPlugin } from '@payloadcms/plugin-mcp'
 import { lexicalEditor } from '@payloadcms/richtext-lexical'
@@ -19,13 +20,29 @@ import { forexTools } from './lib/forex-server'
 const filename = fileURLToPath(import.meta.url)
 const dirname = path.dirname(filename)
 
+const databaseUri = process.env.DATABASE_URI || 'file:./payload.db'
+const usePostgres = /^postgres(ql)?:\/\//i.test(databaseUri)
+
+if (process.env.NODE_ENV === 'production' && !usePostgres) {
+  console.warn(
+    '[TrAIder] DATABASE_URI is not a Postgres URI. Local SQLite files do not persist across serverless deployments.',
+  )
+}
+
 export default buildConfig({
   secret: process.env.PAYLOAD_SECRET || '',
-  db: sqliteAdapter({
-    client: {
-      url: process.env.DATABASE_URI || 'file:./payload.db',
-    },
-  }),
+  db: usePostgres
+    ? postgresAdapter({
+        pool: {
+          connectionString: databaseUri,
+        },
+        push: false,
+      })
+    : sqliteAdapter({
+        client: {
+          url: databaseUri,
+        },
+      }),
   editor: lexicalEditor(),
   admin: {
     user: Admins.slug,
