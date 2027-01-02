@@ -8,8 +8,8 @@ import { BacktestComparisonDialog, MarketSearchBar, MyMarketsSection } from './m
 import { MarketSwitchConfirmDialog, type MarketSwitchGuards, type SwitchMarketRequest } from './use-market'
 import StrategyChat from './strategy-chat'
 import { useWorkspaceTheme, type Theme } from './workspace-theme'
-import { Mt5Setup, useMt5Connection, useMt5Overview, type BacktestJob, type BacktestQueue, type BacktestResult, type BacktestSummary, type Mt5CatalogItem, type Mt5Market, type Mt5Performance, type MyMarket } from './mt5'
-import { actions, demoSignals, isDecision, isPair, markets, pairs, periods, type Decision, type Pair, type Period, type Signal } from '@/lib/forex'
+import { Mt5Setup, useMt5Connection, useMt5Overview, type BacktestJob, type BacktestQueue, type BacktestResult, type BacktestSummary, type DemoBotActivityEntry, type Mt5CatalogItem, type Mt5Market, type Mt5Performance, type MyMarket } from './mt5'
+import { actions, isDecision, isPair, markets, pairs, periods, type Decision, type Pair, type Period, type Signal } from '@/lib/forex'
 import type { ScopePair } from '@/lib/knowledge'
 
 const DEFAULT_SEED_SYMBOLS = ['EURUSDm', 'GBPUSDm', 'USDJPYm', 'AUDUSDm'] as const
@@ -88,7 +88,7 @@ const nav = [
   { name: 'MCP Connector', icon: 'plug' },
 ] as const
 type View = (typeof nav)[number]['name']
-type Source = 'demo' | 'shared'
+type Source = 'bot' | 'shared'
 const panel = 'min-w-0 rounded-[18px] border border-line bg-panel'
 const secondary = 'inline-flex min-h-11 items-center justify-center gap-2 rounded-lg border border-line bg-[#3c3a37] px-3.5 text-sm font-semibold text-ink hover:border-violet/60 hover:bg-[#494642]'
 const lightButton = 'inline-flex min-h-11 items-center justify-center gap-2 rounded-lg border border-(--workspace-line) bg-(--workspace-surface) px-3.5 text-sm font-semibold text-(--workspace-ink) hover:border-[#9471ca] hover:bg-(--workspace-hover)'
@@ -181,13 +181,6 @@ function Chart({ market, period }: { market: Mt5Market; period: Period }) {
   </figure>
 }
 
-function Confidence({ value }: { value: number }) {
-  return <div className="mt-2.5">
-    <div className="mb-2 flex items-center justify-between text-sm"><span className="text-muted">Model confidence</span><span className="font-mono font-semibold text-violet">{value}%</span></div>
-    <div role="meter" aria-label="Model confidence" aria-valuemin={0} aria-valuemax={100} aria-valuenow={value} className="h-1.5 overflow-hidden rounded-full bg-[#353047]"><div className="h-full rounded-full bg-[#b995ff]" style={{ width: `${value}%` }}/></div>
-  </div>
-}
-
 function PerformanceCards({ data, message }: { data?: Mt5Performance | null; message: string }) {
   const money = (value: number) => data ? `${new Intl.NumberFormat(undefined, {
     minimumFractionDigits: data.digits, maximumFractionDigits: data.digits,
@@ -208,18 +201,43 @@ function PerformanceCards({ data, message }: { data?: Mt5Performance | null; mes
   </section>
 }
 
-function CurrentDecision({ signal, source, openLog, error, connected }: { signal?: Signal; source: Source; openLog: () => void; error: string; connected: boolean }) {
+function CurrentDecision({
+  signal,
+  botEntry,
+  source,
+  openLog,
+  error,
+  connected,
+}: {
+  signal?: Signal
+  botEntry?: DemoBotActivityEntry
+  source: Source
+  openLog: () => void
+  error: string
+  connected: boolean
+}) {
   return <section className={`${panel} flex flex-1 flex-col p-2.5`} aria-labelledby="current-heading">
     <h2 id="current-heading" className="px-1.5 pb-2 font-display text-xl font-bold tracking-tight">Status</h2>
     <div className="flex flex-1 flex-col rounded-xl border border-white/10 bg-[#44423f] px-3 pt-2.5">
       <p className="flex items-center gap-2 text-sm font-semibold"><span className={`size-2 shrink-0 rounded-full ${connected ? 'bg-mint' : 'bg-amber'}`} aria-hidden="true"/>{connected ? 'MT5 connected' : 'MT5 disconnected'}</p>
       <div className="mt-2 border-t border-white/15 pt-2">
-        <p className="text-sm text-muted">{source === 'demo' ? 'Latest demo decision' : 'Latest shared decision'}</p>
-        {signal ? <>
-          <div className="mt-2"><Badge action={signal.action}/></div>
-          <p className="mt-2 text-sm leading-relaxed text-muted wrap-break-word">{signal.reason}</p>
-          <Confidence value={signal.confidence}/>
-        </> : <p className="mt-2 text-sm leading-relaxed text-muted">{error || 'No shared decision is available for this market yet.'}</p>}
+        <p className="text-sm text-muted">{source === 'bot' ? 'Latest bot activity' : 'Latest shared decision'}</p>
+        {source === 'bot' ? (
+          botEntry ? <>
+            <p className="mt-2 text-sm font-bold text-ink">{botEntry.event}{botEntry.side ? ` · ${botEntry.side}` : ''}</p>
+            <p className="mt-1 text-sm leading-relaxed text-muted wrap-break-word">{botEntry.reason}</p>
+            <p className="mt-1 font-mono text-xs text-muted">{new Date(botEntry.time * 1000).toISOString().slice(11, 19)} UTC</p>
+          </> : (
+            <p className="mt-2 text-sm leading-relaxed text-muted">
+              {connected ? 'No bot activity recorded yet. Start the bridge bot on a GOOD market to log live events.' : 'Connect MetaTrader 5 to view real bot activity.'}
+            </p>
+          )
+        ) : (
+          signal ? <>
+            <div className="mt-2"><Badge action={signal.action}/></div>
+            <p className="mt-2 text-sm leading-relaxed text-muted wrap-break-word">{signal.reason}</p>
+          </> : <p className="mt-2 text-sm leading-relaxed text-muted">{error || 'No shared decision is available for this market yet.'}</p>
+        )}
       </div>
       <div className="mt-auto flex justify-end"><button type="button" onClick={openLog} className="inline-flex min-h-11 items-center gap-2 text-sm font-semibold text-ink underline-offset-4 hover:underline">View all history <Icon name="arrow" size={16}/></button></div>
     </div>
@@ -233,22 +251,97 @@ function AccountMetric({ label, value, detail }: { label: string; value: string;
   </div>
 }
 
-function DecisionLog({ rows, filter, setFilter, full, onExpand, loading, error, now }: { rows: Signal[]; filter: Decision | 'All'; setFilter: (value: Decision | 'All') => void; full: boolean; onExpand: () => void; loading: boolean; error: string; now: number }) {
+function DecisionLog({
+  source,
+  botEntries,
+  rows,
+  filter,
+  setFilter,
+  full,
+  onExpand,
+  loading,
+  error,
+  now,
+  connected,
+}: {
+  source: Source
+  botEntries: DemoBotActivityEntry[]
+  rows: Signal[]
+  filter: Decision | 'All'
+  setFilter: (value: Decision | 'All') => void
+  full: boolean
+  onExpand: () => void
+  loading: boolean
+  error: string
+  now: number
+  connected: boolean
+}) {
   const filtered = filter === 'All' ? rows : rows.filter((signal) => signal.action === filter)
   const visible = full ? filtered : filtered.slice(0, 4)
+  const visibleBot = full ? botEntries : botEntries.slice(0, 4)
+
+  if (source === 'bot') {
+    return <section className={panel} aria-labelledby="log-heading">
+      <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-4">
+        <div className="flex items-center gap-3">
+          <div className="grid size-9 shrink-0 place-items-center rounded-lg border border-violet/25 bg-[#28223a] text-violet"><Icon name="logs" size={18}/></div>
+          <div>
+            <h2 id="log-heading" className="font-display text-[19px] font-bold leading-tight">Bot Activity Log</h2>
+            <p className="mt-0.5 text-sm text-muted">Real events reported by the MT5 bridge bot. No simulated decisions are shown.</p>
+          </div>
+        </div>
+      </div>
+      {!connected || !visibleBot.length ? (
+        <p role="status" className="border-t border-line px-5 py-6 text-sm text-muted">
+          {!connected
+            ? 'Connect MetaTrader 5 via MCP Connector to view real bot activity.'
+            : 'No bot activity recorded yet. Start the bridge bot on a GOOD market to see opens, closes, skips, and errors.'}
+        </p>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[480px] text-left text-sm">
+            <thead className="border-y border-line bg-[#1c1a28] text-muted">
+              <tr>
+                <th className="w-[120px] py-3 pl-5 font-medium">Time (UTC)</th>
+                <th className="w-[130px] px-2 py-3 font-medium">Event</th>
+                <th className="w-[80px] px-2 py-3 font-medium">Side</th>
+                <th className="px-2 py-3 pr-5 font-medium">Reason</th>
+              </tr>
+            </thead>
+            <tbody>
+              {visibleBot.map((entry) => {
+                const tone = entry.level === 'error' ? 'text-rose' : entry.level === 'warn' ? 'text-amber' : 'text-ink'
+                return <tr key={entry.id} className="border-b border-line/75 last:border-b-0">
+                  <td className="py-3 pl-5 font-mono text-xs text-muted">{new Date(entry.time * 1000).toISOString().slice(11, 19)}</td>
+                  <td className={`px-2 py-3 font-semibold ${tone}`}>{entry.event}</td>
+                  <td className="px-2 py-3 font-mono text-xs text-muted">{entry.side ?? '—'}</td>
+                  <td className="px-2 py-3 pr-5 leading-snug text-muted wrap-break-word">{entry.reason}</td>
+                </tr>
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+      <div className="flex min-h-12 flex-wrap items-center justify-between gap-x-3 border-t border-line px-5 text-sm text-muted">
+        <span>{visibleBot.length} of {botEntries.length} events</span>
+        {!full && <button onClick={onExpand} className="inline-flex min-h-11 items-center gap-2 font-semibold text-violet hover:underline">View full log <Icon name="arrow" size={15}/></button>}
+      </div>
+    </section>
+  }
+
   return <section className={panel} aria-labelledby="log-heading">
     <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-4">
-      <div className="flex items-center gap-3"><div className="grid size-9 shrink-0 place-items-center rounded-lg border border-violet/25 bg-[#28223a] text-violet"><Icon name="logs" size={18}/></div><div><h2 id="log-heading" className="font-display text-[19px] font-bold leading-tight">Decision Log</h2><p className="mt-0.5 text-sm text-muted">A record of bot signals and their reasoning.</p></div></div>
+      <div className="flex items-center gap-3"><div className="grid size-9 shrink-0 place-items-center rounded-lg border border-violet/25 bg-[#28223a] text-violet"><Icon name="logs" size={18}/></div><div><h2 id="log-heading" className="font-display text-[19px] font-bold leading-tight">Shared Decision Log</h2><p className="mt-0.5 text-sm text-muted">Published decisions from the shared database feed.</p></div></div>
       <label className="relative flex items-center"><span className="sr-only">Filter by decision</span><select className={`${secondary} appearance-none pr-9`} value={filter} onChange={(e) => setFilter(isDecision(e.target.value) ? e.target.value : 'All')}><option value="All">All decisions</option>{actions.map((action) => <option key={action}>{action}</option>)}</select><span className="pointer-events-none absolute right-2.5 text-muted"><Icon name="chevron" size={15}/></span></label>
     </div>
-    {loading || error || !visible.length ? <p role="status" className="border-t border-line px-5 py-6 text-sm text-muted">{loading ? 'Checking shared decisions…' : error || 'No decisions match this view.'}</p> :
+    {loading || error || !visible.length ? <p role="status" className="border-t border-line px-5 py-6 text-sm text-muted">{loading ? 'Checking shared decisions…' : error || 'No shared decisions match this view.'}</p> :
       <table className="w-full table-fixed text-left text-sm">
         <thead className="border-y border-line bg-[#1c1a28] text-muted">
-          <tr><th className="w-[77px] py-3 pl-4 font-medium sm:w-[135px] sm:pl-5">Time <span className="hidden lg:inline">(UTC)</span></th><th className="hidden w-[120px] px-2 py-3 font-medium sm:table-cell">Market</th><th className="w-[101px] px-1 py-3 font-medium sm:w-[137px] sm:px-2">Decision</th><th className="px-2 py-3 font-medium">Reasoning</th><th className="hidden w-[123px] py-3 pr-5 text-right font-medium lg:table-cell">Confidence</th></tr>
+          <tr><th className="w-[90px] py-3 pl-4 font-medium sm:w-[135px] sm:pl-5">Time <span className="hidden lg:inline">(UTC)</span></th><th className="hidden w-[120px] px-2 py-3 font-medium sm:table-cell">Market</th><th className="w-[105px] px-1 py-3 font-medium sm:w-[137px] sm:px-2">Decision</th><th className="px-2 py-3 pr-5 font-medium">Reasoning</th></tr>
         </thead>
         <tbody>{visible.map((signal) => <tr key={signal.id} className="border-b border-line/75 last:border-b-0">
           <td className="py-3 pl-4 font-mono text-sm text-muted sm:pl-5"><time dateTime={now ? signal.observedAt : undefined} title={now ? signal.observedAt : undefined}>{now ? utcTime(signal.observedAt) : '—'}</time>{now && signal.observedAt.slice(0, 10) !== new Date(now).toISOString().slice(0, 10) && <span className="block break-all">{signal.observedAt.slice(0, 10)}</span>}</td>
-          <td className="hidden px-2 py-3 font-semibold sm:table-cell">{signal.pair}</td><td className="px-1 py-3 sm:px-2"><Badge action={signal.action}/></td><td className="py-3 pr-4 pl-2 leading-snug text-muted wrap-break-word lg:pr-2">{signal.reason}<span className="mt-1 block font-mono text-xs lg:hidden">{signal.confidence}% confidence</span></td><td className="hidden py-3 pr-5 text-right font-mono text-muted lg:table-cell">{signal.confidence}%</td>
+          <td className="hidden px-2 py-3 font-semibold sm:table-cell">{signal.pair}</td><td className="px-1 py-3 sm:px-2"><Badge action={signal.action}/></td><td className="py-3 pr-5 pl-2 leading-snug text-muted wrap-break-word">{signal.reason}</td>
         </tr>)}</tbody>
       </table>}
     <div className="flex min-h-12 flex-wrap items-center justify-between gap-x-3 border-t border-line px-5 text-sm text-muted"><span>{visible.length} of {filtered.length} decisions</span>{!full && <button onClick={onExpand} className="inline-flex min-h-11 items-center gap-2 font-semibold text-violet hover:underline">View full log <Icon name="arrow" size={15}/></button>}</div>
@@ -308,8 +401,8 @@ const profileItems = [
 ] as const
 
 function DecisionSource({ source, onChange, className = '' }: { source: Source; onChange: (source: Source) => void; className?: string }) {
-  return <select aria-label="Decision source" className={`${lightButton} ${className}`} value={source} onChange={(event) => onChange(event.target.value === 'shared' ? 'shared' : 'demo')}>
-    <option value="demo">Demo decisions</option><option value="shared">Shared feed</option>
+  return <select aria-label="Decision source" className={`${lightButton} ${className}`} value={source} onChange={(event) => onChange(event.target.value === 'shared' ? 'shared' : 'bot')}>
+    <option value="bot">Bot activity log</option><option value="shared">Shared feed</option>
   </select>
 }
 
@@ -383,7 +476,7 @@ function ProfileMenu({ displayName, account, connected, openSetup, theme, setThe
         {connected && account && <p className="text-sm leading-relaxed text-(--workspace-muted)">{account.mode === 'demo' ? 'Real accounts are blocked from order execution. Demo orders require --allow-demo-trading on the bridge.' : 'Real account connected: order execution is permanently disabled.'}</p>}
         <button type="button" className={`${lightButton} w-full`} onClick={() => { dialog.current?.close(); openSetup() }}>Manage connection</button>
       </div>}
-      {section === 'AI Models' && <p className="text-sm leading-relaxed text-(--workspace-muted)">No AI model is configured in this workspace. The Decision Log shows simulated decisions or signals from the shared feed.</p>}
+      {section === 'AI Models' && <p className="text-sm leading-relaxed text-(--workspace-muted)">No autonomous AI model is configured. Execution uses fixed, backtest-gated rules inside the MT5 bridge, and the Decision Log shows real bot activity or shared database records.</p>}
       {section === 'Theme' && <fieldset className="space-y-2">
         <legend className="mb-3 text-sm text-(--workspace-muted)">Choose a theme for this session.</legend>
         {(['light', 'dark'] as const).map((option) => <label key={option} className="flex min-h-11 cursor-pointer items-center gap-3 rounded-lg border border-(--workspace-line) px-3 text-sm font-semibold capitalize has-checked:border-[#9471ca] has-checked:bg-(--workspace-hover)">
@@ -395,7 +488,7 @@ function ProfileMenu({ displayName, account, connected, openSetup, theme, setThe
         <DecisionSource source={source} onChange={onSourceChange} className="w-full"/>
         <p className="text-(--workspace-muted)">Applies to Status and the Decision Log for this session.</p>
       </div>}
-      {section === 'About' && <p className="text-sm leading-relaxed text-(--workspace-muted)">TrAIder is a read-only forex workspace for monitoring MetaTrader 5 data and reviewing trade signals. It does not place orders.</p>}
+      {section === 'About' && <p className="text-sm leading-relaxed text-(--workspace-muted)">TrAIder is a demo-account learning workspace for monitoring MetaTrader 5 data, running strategy backtests, and reviewing real bot activity. Real accounts are permanently read-only.</p>}
     </dialog>
   </div>
 }
@@ -406,7 +499,7 @@ export default function HomePage({ displayName }: { displayName?: string }) {
   const [pair, setPair] = useState<string>('EUR/USD')
   const [myMarkets, setMyMarkets] = useState<MyMarket[]>(DEFAULT_FALLBACK_MARKETS)
   const [period, setPeriod] = useState<Period>('1H')
-  const [source, setSource] = useState<Source>('demo')
+  const [source, setSource] = useState<Source>('bot')
   const [filter, setFilter] = useState<Decision | 'All'>('All')
   const [now, setNow] = useState(0)
   const [feed, setFeed] = useState<{ pair: string; rows: Signal[]; error: string } | null>(null)
@@ -744,7 +837,8 @@ export default function HomePage({ displayName }: { displayName?: string }) {
   const chooseSource = (value: Source) => { if (value !== source) { setFilter('All'); setFeed(null); setSource(value) } }
   const changeView = (value: View) => { setView(value); main.current?.focus({ preventScroll: true }); window.scrollTo(0, 0) }
   const demoPair = toDemoPair(pair)
-  const rows = source === 'demo' ? (demoPair ? demoSignals(demoPair, now) : []) : feed?.pair === pair ? feed.rows : []
+  const botEntries = connected ? (desk.state?.bot.activityLog ?? []) : []
+  const rows = source === 'shared' && feed?.pair === pair ? feed.rows : []
   const error = source === 'shared' && feed?.pair === pair ? feed.error : ''
   const loading = source === 'shared' && feed?.pair !== pair
   const description: Record<View, string> = {
@@ -834,7 +928,7 @@ export default function HomePage({ displayName }: { displayName?: string }) {
                 <AccountMetric label="Equity" value={equity ? formatMoney(equity.value, equity.currency, equity.digits) : '—'} detail={equity ? 'Current MT5 account equity' : 'Equity is unavailable. Connect using the latest MT5 bridge.'}/>
                 <AccountMetric label="Total Earned" value={performance ? formatMoney(performance.earned, performance.currency, performance.digits) : '—'} detail="Net profit or loss from closed MT5 positions"/>
               </dl>
-              <CurrentDecision signal={rows[0]} source={source} openLog={linkToLog} error={loading ? 'Checking shared decisions…' : error} connected={connected}/>
+              <CurrentDecision signal={rows[0]} botEntry={botEntries[0]} source={source} openLog={linkToLog} error={loading ? 'Checking shared decisions…' : error} connected={connected}/>
             </div>
           </div>
           {connected && <PerformanceCards data={performance} message={mt5Message}/>}
@@ -842,7 +936,7 @@ export default function HomePage({ displayName }: { displayName?: string }) {
         {view === 'Knowledge Base' && <KnowledgeBase selectedPair={(demoPair ?? 'EUR/USD') as ScopePair} availablePairs={marketSymbols} backtestResults={backtestResults}/>}
         {view === 'Strategy Chat' && <StrategyChat selectedPair={(demoPair ?? 'EUR/USD') as ScopePair} selectedPeriod={period} availablePairs={marketSymbols}/>}
         {view === 'Decision Log' && <div className="grid gap-4">
-          <DecisionLog rows={rows} filter={filter} setFilter={setFilter} full onExpand={linkToLog} loading={loading} error={error} now={now}/>
+          <DecisionLog source={source} botEntries={botEntries} rows={rows} filter={filter} setFilter={setFilter} full onExpand={linkToLog} loading={loading} error={error} now={now} connected={connected}/>
           <Mt5DealsSection connected={connected} account={account} state={desk.state}/>
         </div>}
         {view === 'Markets' && <div className="grid gap-4">
