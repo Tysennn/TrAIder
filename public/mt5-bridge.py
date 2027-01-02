@@ -25,7 +25,7 @@ HOST = "127.0.0.1"
 PORT = 8765
 MCP_PATH = "/mcp"
 PAIR_PATH = "/pair"
-BRIDGE_VERSION = "2.9.0"
+BRIDGE_VERSION = "2.10.0"
 MAX_UPDATE_BODY_BYTES = 512 * 1024
 MAX_PAIR_BODY_BYTES = 256
 PAIR_TIMEOUT_SECONDS = 60.0
@@ -105,8 +105,9 @@ H4_SECONDS = 4 * 3600
 M15_SECONDS = 900
 MAX_CANDLE_STALE_SECONDS = 2 * H1_SECONDS
 SESSION_START_HOUR = 8
-SESSION_END_HOUR = 17
-WEEKEND_CLOSE_HOUR = 20
+SESSION_END_HOUR = 16
+DAY_TRADE_CLOSE_HOUR = 17
+WEEKEND_CLOSE_HOUR = 17
 
 STRATEGY_TREND_BREAKOUT = "trend_breakout"
 STRATEGY_LONDON_RANGE = "london_range_breakout"
@@ -153,7 +154,7 @@ STRATEGY_LIBRARY: tuple[dict[str, Any], ...] = (
         "name": "Trend Breakout",
         "timeframe": "1H",
         "direction": "Both",
-        "rules": "H4 EMA 50/200 defines trend (buy only above, sell only below). H1 close breaks previous 20-bar high/low. Stop: 1.5 x H1 ATR(14). Target: 2R. Exit on opposite H1 10-bar high/low or Friday 20:00 UTC. Entries: 08:00-17:00 UTC.",
+        "rules": "H4 EMA 50/200 defines trend (buy only above, sell only below). H1 close breaks previous 20-bar high/low. Stop: 1.5 x H1 ATR(14). Target: 2R. Exit on opposite H1 10-bar high/low. Entries: 08:00-16:00 UTC. Close all positions by 17:00 UTC (no overnight/weekend holds).",
         "riskRules": "Max 1% equity risk at stop (incl. costs), max 0.10 lot, 1 open position, 2 trades/day, 3% daily loss limit, 10% peak drawdown halt, news blackout ±30m.",
         "label": "Unproven until tested",
     },
@@ -1535,6 +1536,7 @@ def _backtest_config_hash(symbol: str, info, strategy_id: str = STRATEGY_TREND_B
             "slTpRr": SL_TP_RR,
             "sessionStartHour": SESSION_START_HOUR,
             "sessionEndHour": SESSION_END_HOUR,
+            "dayTradeCloseHour": DAY_TRADE_CLOSE_HOUR,
             "weekendCloseHour": WEEKEND_CLOSE_HOUR,
             "lrbRangeStart": LRB_RANGE_START_HOUR,
             "lrbRangeEnd": LRB_RANGE_END_HOUR,
@@ -2129,10 +2131,10 @@ def _run_backtest_segment(
             prev_10_low=prev_10_low,
         )
 
-        is_weekend_close = (bar_dt.weekday() == 4 and bar_dt.hour >= WEEKEND_CLOSE_HOUR)
+        is_day_close = bar_dt.hour >= DAY_TRADE_CLOSE_HOUR
         if open_pos is not None:
-            if is_weekend_close:
-                pending_exit_reason = "Weekend"
+            if is_day_close:
+                pending_exit_reason = "DayClose"
                 continue
             if open_pos["side"] == "Buy" and sig["exitLong"]:
                 pending_exit_reason = "Exit10Low"
@@ -2140,7 +2142,7 @@ def _run_backtest_segment(
                 pending_exit_reason = "Exit10High"
             continue
 
-        if is_weekend_close:
+        if is_day_close:
             continue
         if not (SESSION_START_HOUR <= bar_dt.hour < SESSION_END_HOUR):
             continue
@@ -4433,6 +4435,61 @@ class _DemoBot:
                 self._last_error = msg
             self._append_log("Error", msg, level="error", side=side, candle_time=candle_time, at=now)
 
+    def close_due_positions(self, account, login: str, server: str, now: float, *, include_same_day_close: bool = True) -> list[dict[str, Any]]:
+        """Close bot-managed positions that are from an earlier UTC day or past 17:00 UTC.
+
+        Runs even when the bot is stopped, orders are blocked, limits are reached, or strategy changed.
+        Never touches positions without BOT_MAGIC.
+        """
+        if not self._allow_demo_trading or account.trade_mode != self._mt5.ACCOUNT_TRADE_MODE_DEMO:
+            return []
+        dt_now = datetime.fromtimestamp(now, tz=timezone.utc)
+        today_date = dt_now.date()
+        today = utc_date_str(now)
+        is_day_close = include_same_day_close and dt_now.hour >= DAY_TRADE_CLOSE_HOUR
+
+        open_positions = self._mt5.positions_get() or ()
+        bot_positions = [p for p in open_positions if int(getattr(p, "magic", 0)) == BOT_MAGIC]
+        outcomes: list[dict[str, Any]] = []
+        for pos in bot_positions:
+            ticket = int(pos.ticket)
+            pos_time = int(getattr(pos, "time", 0) or 0)
+            from_earlier_day = False
+            if pos_time > 0:
+                pos_date = datetime.fromtimestamp(pos_time, tz=timezone.utc).date()
+                from_earlier_day = pos_date < today_date
+            if not (from_earlier_day or is_day_close):
+                continue
+
+            reason_label = "earlier-day position" if from_earlier_day else f"{DAY_TRADE_CLOSE_HOUR:02d}:00 UTC day-trade close"
+            close_req = f"bot-dayclose-{today}-{ticket}-{secrets.token_hex(3)}"
+            close_res = _execute_demo_close(
+                self._mt5, account,
+                clean_login=login, clean_server=server, ticket=ticket, clean_req=close_req,
+                resolved_demo_state=self._demo_state_path, demo_state_lock=self._demo_state_lock, now=now,
+            )
+            if close_res.get("status") == "ok":
+                with self._lock:
+                    if self._pending_close_ticket == ticket:
+                        self._pending_close_ticket = None
+                        self._pending_open_side = None
+                    self._last_error = None
+                self._append_log("Closed", f"Closed #{ticket} ({reason_label}).", ticket=ticket, at=now)
+            else:
+                retcode = close_res.get("retcode")
+                msg = close_res.get("message", "Close failed.")
+                if retcode == 10018:
+                    alert = f"Market closed — could not close {reason_label} #{ticket}. Will close when market reopens."
+                else:
+                    alert = f"Failed to close {reason_label} #{ticket}: {msg}. Will retry."
+                with self._lock:
+                    self._pending_close_ticket = ticket
+                    self._pending_open_side = None
+                    self._last_error = alert
+                self._append_log("Close failed", alert, level="error", ticket=ticket, at=now)
+            outcomes.append({"ticket": ticket, "fromEarlierDay": from_earlier_day, **close_res})
+        return outcomes
+
     def _run_tick(self, account, login: str, server: str, now: float) -> None:
         if account.trade_mode != self._mt5.ACCOUNT_TRADE_MODE_DEMO:
             self.stop("Bot stopped: only MT5 DEMO accounts are allowed.")
@@ -4524,28 +4581,12 @@ class _DemoBot:
                     )
                     return
 
-        # Always close the bot's own positions before the weekend (even if blocked/halted).
+        # Always close earlier-day or >= 17:00 UTC bot positions (even if blocked, halted, or strategy changed).
         dt_now = datetime.fromtimestamp(now, tz=timezone.utc)
-        if dt_now.weekday() == 4 and dt_now.hour >= WEEKEND_CLOSE_HOUR:
-            open_positions = self._mt5.positions_get() or ()
-            bot_positions = [p for p in open_positions if int(getattr(p, "magic", 0)) == BOT_MAGIC]
-            for pos in bot_positions:
-                ticket = int(pos.ticket)
-                close_req = f"bot-weekend-{today}-{ticket}"
-                close_res = _execute_demo_close(
-                    self._mt5, account,
-                    clean_login=login, clean_server=server, ticket=ticket, clean_req=close_req,
-                    resolved_demo_state=self._demo_state_path, demo_state_lock=self._demo_state_lock, now=now,
-                )
-                if close_res.get("status") != "ok":
-                    msg = close_res.get("message", "Weekend close failed.")
-                    with self._lock:
-                        self._pending_close_ticket = ticket
-                        self._pending_open_side = None
-                        self._last_error = msg
-                    self._append_log("Close failed", f"Weekend close failed for #{ticket}: {msg}. Will retry.", level="error", ticket=ticket, at=now)
-                    return
-                self._append_log("Closed", f"Closed position #{ticket} before the weekend.", ticket=ticket, at=now)
+        due_results = self.close_due_positions(account, login, server, now, include_same_day_close=True)
+        if any(r.get("status") != "ok" for r in due_results):
+            return
+        if dt_now.hour >= DAY_TRADE_CLOSE_HOUR:
             return
 
         if halted_dd:
@@ -5000,8 +5041,14 @@ def create_bridge(
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False))
     def verify_mt5_account(login: str, server: str) -> dict[str, Any]:
         """Confirm the requested Exness login and server match an online MT5 terminal."""
+        clean_login = login.strip()
+        clean_server = server.strip()
+        def verify_and_cleanup(account):
+            if allow_demo_trading and account.trade_mode == mt5.ACCOUNT_TRADE_MODE_DEMO:
+                bot.close_due_positions(account, clean_login, clean_server, now_fn(), include_same_day_close=True)
+            return {}
         with terminal_lock:
-            return verify_account(mt5, login.strip(), server.strip())
+            return verify_account(mt5, clean_login, clean_server, verify_and_cleanup)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False))
     def get_mt5_overview(login: str, server: str, pair: str, period: str) -> dict[str, Any]:
@@ -5048,6 +5095,9 @@ def create_bridge(
         key = _account_key(clean_server, clean_login)
 
         def read(account):
+            if allow_demo_trading and account.trade_mode == mt5.ACCOUNT_TRADE_MODE_DEMO:
+                # Enforce overnight / 17:00 UTC closes even while the bot is Stopped.
+                bot.close_due_positions(account, clean_login, clean_server, now, include_same_day_close=True)
             equity = _safe_float(getattr(account, "equity", 0.0), 0.0)
             with demo_state_lock:
                 all_state = load_demo_state(resolved_demo_state)

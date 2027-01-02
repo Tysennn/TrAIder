@@ -1447,8 +1447,8 @@ class SharedSpreadRuleTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_bridge_version_bumped_to_2_9_0(self):
-        self.assertEqual(bridge["BRIDGE_VERSION"], "2.9.0")
+    def test_bridge_version_bumped_to_2_10_0(self):
+        self.assertEqual(bridge["BRIDGE_VERSION"], "2.10.0")
 
     def test_check_spread_allowed_helper_rules(self):
         fn = bridge["_check_spread_allowed"]
@@ -2455,6 +2455,82 @@ class RobustnessAndQueueTests(unittest.TestCase):
         snap2 = call_mcp_tool(app2, "get_backtest_status", {"login": self.LOGIN, "server": self.SERVER})
         self.assertEqual(snap2["queue"]["status"], "paused")
         self.assertEqual(snap2["queue"]["pendingCount"], 2)
+
+
+class DayTradingRulesTests(unittest.TestCase):
+    LOGIN = "12345678"
+    SERVER = "Exness-MT5Trial"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = Path(self.tmp.name) / "paired.json"
+        self.demo_state = Path(self.tmp.name) / "demo.json"
+        self.bt_store = Path(self.tmp.name) / "backtests.json"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_entries_restricted_to_08_00_to_16_00_utc(self):
+        # 2026-01-02 16:00 UTC must be refused.
+        at_16 = 1767369600.0
+        mt5 = FakeMt5(equity=10000.0)
+        app = bridge["create_bridge"](
+            mt5, ORIGIN, allow_demo_trading=True,
+            store_path=self.store, demo_state_path=self.demo_state, backtest_store_path=self.bt_store,
+            news_provider=lambda now: {"updatedAt": now, "events": []},
+            now_fn=lambda: at_16,
+        )
+        res = call_mcp_tool(app, "place_demo_order", {"login": self.LOGIN, "server": self.SERVER, "side": "Buy", "request_id": "dt-16"})
+        self.assertEqual(res["status"], "outside_session")
+        self.assertEqual(mt5.send_calls, [])
+
+    def test_closes_all_bot_positions_at_17_00_utc_even_when_blocked_and_ignores_foreign(self):
+        # 2026-01-02 17:00 UTC
+        at_17 = 1767373200.0
+        bot_pos = Row(ticket=501, symbol="EURUSDm", type=0, volume=0.01, magic=bridge["BOT_MAGIC"], time=int(at_17) - 3600)
+        foreign_pos = Row(ticket=502, symbol="EURUSDm", type=0, volume=0.01, magic=999999, time=int(at_17) - 3600)
+        mt5 = FakeMt5(positions=[bot_pos, foreign_pos], equity=10000.0)
+        app = bridge["create_bridge"](
+            mt5, ORIGIN, allow_demo_trading=True,
+            store_path=self.store, demo_state_path=self.demo_state, backtest_store_path=self.bt_store,
+            news_provider=lambda now: {"updatedAt": now, "events": []},
+            now_fn=lambda: at_17,
+        )
+        # Even with new orders blocked, 17:00 UTC close runs.
+        call_mcp_tool(app, "set_demo_orders_blocked", {"login": self.LOGIN, "server": self.SERVER, "blocked": True})
+        call_mcp_tool(app, "get_demo_trading_state", {"login": self.LOGIN, "server": self.SERVER})
+        closed_tickets = [c.get("position") for c in mt5.send_calls]
+        self.assertEqual(closed_tickets, [501])
+
+    def test_closes_earlier_day_position_when_bot_is_stopped_and_alerts_if_market_closed(self):
+        # 2026-01-02 10:00 UTC; bot position opened 2026-01-01 12:00 UTC (earlier day).
+        now_ts = 1767348000.0
+        yesterday_ts = 1767268800
+        old_bot_pos = Row(ticket=601, symbol="EURUSDm", type=0, volume=0.01, magic=bridge["BOT_MAGIC"], time=yesterday_ts)
+        mt5_closed = FakeMt5(positions=[old_bot_pos], equity=10000.0, send_retcode=10018, send_comment="Market closed")
+        app = bridge["create_bridge"](
+            mt5_closed, ORIGIN, allow_demo_trading=True,
+            store_path=self.store, demo_state_path=self.demo_state, backtest_store_path=self.bt_store,
+            news_provider=lambda now: {"updatedAt": now, "events": []},
+            now_fn=lambda: now_ts,
+        )
+        self.assertFalse(app._bot.snapshot()["running"])
+        call_mcp_tool(app, "verify_mt5_account", {"login": self.LOGIN, "server": self.SERVER})
+        snap = app._bot.snapshot()
+        self.assertIn("market closed", (snap["lastError"] or "").lower())
+        self.assertIn("reopens", (snap["lastError"] or "").lower())
+
+        # When market reopens (retcode OK), verifying closes the earlier-day position while bot stays stopped.
+        mt5_open = FakeMt5(positions=[old_bot_pos], equity=10000.0)
+        app2 = bridge["create_bridge"](
+            mt5_open, ORIGIN, allow_demo_trading=True,
+            store_path=self.store, demo_state_path=self.demo_state, backtest_store_path=self.bt_store,
+            news_provider=lambda now: {"updatedAt": now, "events": []},
+            now_fn=lambda: now_ts,
+        )
+        call_mcp_tool(app2, "verify_mt5_account", {"login": self.LOGIN, "server": self.SERVER})
+        self.assertEqual([c.get("position") for c in mt5_open.send_calls], [601])
+        self.assertFalse(app2._bot.snapshot()["running"])
 
 
 if __name__ == "__main__":

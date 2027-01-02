@@ -40,6 +40,21 @@ function formatCountdown(nextCandleTime: number | null | undefined, nowMs: numbe
   return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`
 }
 
+function formatDayTradeCloseInfo(nowMs: number): { localLabel: string; countdown: string } {
+  const now = new Date(nowMs)
+  const target = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 17, 0, 0, 0))
+  if (target.getTime() <= nowMs) {
+    target.setUTCDate(target.getUTCDate() + 1)
+  }
+  const localLabel = target.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
+  const totalSec = Math.max(0, Math.floor((target.getTime() - nowMs) / 1000))
+  const hh = Math.floor(totalSec / 3600)
+  const mm = Math.floor((totalSec % 3600) / 60)
+  const ss = totalSec % 60
+  const countdown = `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}`
+  return { localLabel, countdown }
+}
+
 function makeRequestId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID()
@@ -498,6 +513,10 @@ export default function DemoTradingDesk({
 
     <div className={`${card} grid gap-4`}>
       <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted">
+        {nowMs > 0 && (() => {
+          const { localLabel, countdown } = formatDayTradeCloseInfo(nowMs)
+          return <span className="w-full font-semibold text-ink">Day trading: positions close at {localLabel} <span className="font-mono font-normal text-muted">(in {countdown})</span></span>
+        })()}
         <span>Status: <strong className={botRunning ? 'text-mint' : 'text-ink'}>{botRunning ? 'Running' : 'Stopped'}</strong></span>
         <span>Last candle: <strong className="font-mono text-ink">{lastCandleText}</strong></span>
         <span>Next candle in: <strong className="font-mono text-ink">{nextCountdown}</strong></span>
@@ -519,7 +538,7 @@ export default function DemoTradingDesk({
           <button type="button" className={danger} disabled={!connected || !isDemo || blocked} onClick={() => void toggleBlocked(true)}>Block all new orders</button>
           <button type="button" className={control} disabled={!connected || !isDemo || !blocked} onClick={() => void toggleBlocked(false)}>Allow orders again</button>
         </div>
-        <p className="mt-2 text-xs text-muted">Runs inside the bridge process and keeps running if you close this tab. Stops automatically on bridge restart or 10% peak drawdown. Opposite 10-bar exits and Friday weekend closes still run even if new orders are blocked or limits are reached.</p>
+        <p className="mt-2 text-xs text-muted">Runs inside the bridge process and keeps running if you close this tab. New entries allowed 08:00–16:00 UTC. Every bot position closes at 17:00 UTC (even if new orders are blocked, limits are reached, or the strategy changed). Stops automatically on bridge restart or 10% peak drawdown.</p>
       </fieldset>
       <fieldset disabled={!connected || busyAction}>
         <legend className="mb-2 text-sm font-semibold text-muted">Manual demo order · {calcLot > 0 ? `${calcLot.toFixed(2)} lot` : 'sizing skipped'} ({state?.symbol ?? 'EURUSDm'})</legend>
