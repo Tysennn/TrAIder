@@ -1447,8 +1447,8 @@ class SharedSpreadRuleTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_bridge_version_bumped_to_2_8_0(self):
-        self.assertEqual(bridge["BRIDGE_VERSION"], "2.8.0")
+    def test_bridge_version_bumped_to_2_9_0(self):
+        self.assertEqual(bridge["BRIDGE_VERSION"], "2.9.0")
 
     def test_check_spread_allowed_helper_rules(self):
         fn = bridge["_check_spread_allowed"]
@@ -1681,9 +1681,11 @@ class BacktestEngineTests(unittest.TestCase):
             initial_equity=10000.0,
             now=self.now,
         )
-        self.assertEqual(result["status"], "NOT_ENOUGH_DATA")
+        self.assertEqual(result["status"], "FAILED")
+        self.assertEqual(result["verdict"], "FAILED")
+        self.assertTrue(result["notEnoughData"])
         self.assertFalse(result["passed"])
-        self.assertEqual(result["reasons"][0].startswith("Insufficient history"), True)
+        self.assertTrue(result["reasons"][0].startswith("Not enough data to judge"))
 
     def test_background_backtest_runs_persists_and_supports_cancel(self):
         mt5 = FakeMt5(equity=10000.0)
@@ -1719,7 +1721,9 @@ class BacktestEngineTests(unittest.TestCase):
         self.assertIsNotNone(snap)
         self.assertEqual(snap["job"]["status"], "completed")
         self.assertIn("EURUSDm", snap["results"])
-        self.assertEqual(snap["results"]["EURUSDm"]["status"], "NOT_ENOUGH_DATA")
+        self.assertEqual(snap["results"]["EURUSDm"]["status"], "FAILED")
+        self.assertEqual(snap["results"]["EURUSDm"]["verdict"], "FAILED")
+        self.assertTrue(snap["results"]["EURUSDm"]["notEnoughData"])
 
         # Cancel when idle returns idle cleanly.
         cancel_res = call_mcp_tool(app, "cancel_backtest", {"login": self.LOGIN, "server": self.SERVER})
@@ -2219,58 +2223,76 @@ class RobustnessAndQueueTests(unittest.TestCase):
         hit_m1 = fn("Buy", 1.0950, 1.1150, parent, 0.0, 0.0, m1)
         self.assertEqual(hit_m1[0], "TP")
 
-    def test_walk_forward_confidence_interval_and_verdicts(self):
-        ci_fn = bridge["_compute_confidence_interval_95"]
-        ci_pos = ci_fn([20.0, 22.0, 19.0, 21.0, 20.5, 19.5, 22.0, 21.0])
-        self.assertTrue(ci_pos["aboveZero"])
-        ci_noisy = ci_fn([50.0, -45.0, 10.0, -8.0, 12.0, -10.0])
-        self.assertFalse(ci_noisy["aboveZero"])
+    def test_verdict_boundaries_great_good_failed_and_recheck(self):
+        cls = bridge["_classify_backtest_verdict"]
+        base_older = {"trades": 50, "netAbs": 10.0}
 
-        wf_fn = bridge["_compute_walk_forward"]
-        trades = [{"exitTime": 1000 + i * 1000, "pnl": 10.0 if i != 5 else -5.0} for i in range(12)]
-        wf = wf_fn(trades, num_periods=4)
-        self.assertTrue(wf["majorityProfitable"])
+        # GREAT: newest trades >= 30, PF >= 1.2, net > 0, DD <= 10%, older profitable
+        v, reasons, ned = cls(base_older, {"trades": 30, "netAbs": 50.0, "profitFactor": 1.2, "maxDdPct": 10.0})
+        self.assertEqual(v, "GREAT")
+        self.assertEqual(reasons, [])
+        self.assertFalse(ned)
 
-        v_fn = bridge["_compute_strategy_verdict"]
-        # GOOD requires base pass + WF majority + stress net > 0 + CI low > 0.
-        v_good, _ = v_fn(
-            passed_base=True, not_enough_data=False,
-            older={"netAbs": 50.0}, newer={"netAbs": 40.0},
-            walk_forward=wf, stress_net=35.0, ci95=ci_pos,
+        # GOOD: PF 1.19 (below 1.2, >= 1.1)
+        v, reasons, ned = cls(base_older, {"trades": 30, "netAbs": 20.0, "profitFactor": 1.19, "maxDdPct": 9.9})
+        self.assertEqual(v, "GOOD")
+        self.assertIn("thin", " ".join(reasons).lower())
+        self.assertFalse(ned)
+
+        # GOOD boundary: PF == 1.1
+        v, _, ned = cls(base_older, {"trades": 30, "netAbs": 1.0, "profitFactor": 1.1, "maxDdPct": 10.0})
+        self.assertEqual(v, "GOOD")
+        self.assertFalse(ned)
+
+        # FAILED: PF == 1.09
+        v, reasons, ned = cls(base_older, {"trades": 30, "netAbs": 1.0, "profitFactor": 1.09, "maxDdPct": 5.0})
+        self.assertEqual(v, "FAILED")
+        self.assertFalse(ned)
+        self.assertIn("profit factor", " ".join(reasons).lower())
+
+        # FAILED: DD > 10%
+        v, reasons, ned = cls(base_older, {"trades": 40, "netAbs": 50.0, "profitFactor": 1.5, "maxDdPct": 10.1})
+        self.assertEqual(v, "FAILED")
+        self.assertFalse(ned)
+        self.assertIn("drawdown", " ".join(reasons).lower())
+
+        # FAILED: older not profitable
+        v, reasons, ned = cls({"trades": 50, "netAbs": 0.0}, {"trades": 40, "netAbs": 50.0, "profitFactor": 1.5, "maxDdPct": 5.0})
+        self.assertEqual(v, "FAILED")
+        self.assertFalse(ned)
+        self.assertIn("older", " ".join(reasons).lower())
+
+        # FAILED with "Not enough data to judge": newest trades == 29 (never says lost money)
+        v, reasons, ned = cls(base_older, {"trades": 29, "netAbs": 50.0, "profitFactor": 2.0, "maxDdPct": 2.0})
+        self.assertEqual(v, "FAILED")
+        self.assertTrue(ned)
+        msg = " ".join(reasons)
+        self.assertIn("Not enough data to judge", msg)
+        self.assertNotIn("not profitable", msg.lower())
+
+        # Recheck upgrades/downgrades saved legacy records using actual older/newer segments.
+        rechecked = bridge["_recheck_strategy_entry"](
+            {
+                "verdict": "WEAK",
+                "status": "FAILED",
+                "passed": False,
+                "older": base_older,
+                "newer": {"trades": 35, "netAbs": 15.0, "profitFactor": 1.15, "maxDdPct": 6.0},
+                "testedAt": int(self.now),
+                "expiresAt": int(self.now) + bridge["BACKTEST_PASS_TTL_SECONDS"],
+            },
+            now=self.now,
         )
-        self.assertEqual(v_good, "GOOD")
+        self.assertEqual(rechecked["verdict"], "GOOD")
+        self.assertTrue(rechecked["passed"])
+        self.assertTrue(rechecked["validPass"])
 
-        # Profitable but misses CI / stress -> WEAK (never GOOD).
-        v_weak, reasons = v_fn(
-            passed_base=True, not_enough_data=False,
-            older={"netAbs": 50.0}, newer={"netAbs": 40.0},
-            walk_forward=wf, stress_net=-5.0, ci95=ci_noisy,
-        )
-        self.assertEqual(v_weak, "WEAK")
-        self.assertTrue(len(reasons) >= 1)
-
-        # Negative total net -> FAILING.
-        v_fail, _ = v_fn(
-            passed_base=False, not_enough_data=False,
-            older={"netAbs": -30.0}, newer={"netAbs": -10.0},
-            walk_forward=wf, stress_net=-50.0, ci95=ci_noisy,
-        )
-        self.assertEqual(v_fail, "FAILING")
-
-        # Too few trades -> CAN'T JUDGE.
-        v_cant, _ = v_fn(
-            passed_base=False, not_enough_data=True,
-            older={"netAbs": 10.0}, newer={"netAbs": 5.0},
-            walk_forward=None, stress_net=None, ci95=None,
-        )
-        self.assertEqual(v_cant, "CAN'T JUDGE")
-
-    def test_research_equity_and_non_good_verdict_never_unlock_bot(self):
+    def test_research_equity_and_failed_verdict_never_unlock_bot_and_good_starts_demo_trial(self):
         mt5 = FakeMt5(equity=100.0)
         info = mt5.symbol_info("EURUSDm")
         key = bridge["_account_key"](self.SERVER, self.LOGIN)
 
-        # 1) WEAK verdict stored in live accounts must NOT unlock the bot.
+        # 1) FAILED verdict stored in live accounts must NOT unlock the bot.
         bridge["save_backtest_store"](self.bt_store, {
             "accounts": {
                 key: {
@@ -2280,9 +2302,11 @@ class RobustnessAndQueueTests(unittest.TestCase):
                             "trend_breakout": {
                                 "strategyId": "trend_breakout",
                                 "status": "FAILED",
-                                "verdict": "WEAK",
+                                "verdict": "FAILED",
                                 "passed": False,
-                                "reasons": ["+50% costs negative"],
+                                "older": {"trades": 40, "netAbs": 20.0},
+                                "newer": {"trades": 35, "netAbs": 5.0, "profitFactor": 1.05, "maxDdPct": 4.0},
+                                "reasons": ["Profit factor too low"],
                                 "testedAt": int(self.now),
                                 "expiresAt": int(self.now) + bridge["BACKTEST_PASS_TTL_SECONDS"],
                                 "configHash": bridge["_backtest_config_hash"]("EURUSDm", info, "trend_breakout"),
@@ -2291,7 +2315,7 @@ class RobustnessAndQueueTests(unittest.TestCase):
                     }
                 }
             },
-            # 2) GOOD verdict inside researchAccounts must NEVER unlock the bot.
+            # 2) GREAT verdict inside researchAccounts must NEVER unlock the bot.
             "researchAccounts": {
                 key: {
                     "EURUSDm": {
@@ -2300,10 +2324,12 @@ class RobustnessAndQueueTests(unittest.TestCase):
                         "strategies": {
                             "trend_breakout": {
                                 "strategyId": "trend_breakout",
-                                "status": "PASSED",
-                                "verdict": "GOOD",
+                                "status": "GREAT",
+                                "verdict": "GREAT",
                                 "passed": True,
                                 "isResearch": True,
+                                "older": {"trades": 40, "netAbs": 50.0},
+                                "newer": {"trades": 35, "netAbs": 40.0, "profitFactor": 1.5, "maxDdPct": 4.0},
                                 "reasons": [],
                                 "testedAt": int(self.now),
                                 "expiresAt": int(self.now) + bridge["BACKTEST_PASS_TTL_SECONDS"],
@@ -2322,7 +2348,45 @@ class RobustnessAndQueueTests(unittest.TestCase):
         )
         res = call_mcp_tool(app, "start_demo_bot", {"login": self.LOGIN, "server": self.SERVER})
         self.assertEqual(res["status"], "not_backtested")
-        self.assertIn("WEAK", res["message"])
+        self.assertIn("FAILED", res["message"])
+
+        # 3) GOOD verdict allows starting as "Demo trial" and tracks trades/net result.
+        bridge["save_backtest_store"](self.bt_store, {
+            "accounts": {
+                key: {
+                    "EURUSDm": {
+                        "symbol": "EURUSDm",
+                        "strategies": {
+                            "trend_breakout": {
+                                "strategyId": "trend_breakout",
+                                "status": "GOOD",
+                                "verdict": "GOOD",
+                                "passed": True,
+                                "older": {"trades": 40, "netAbs": 20.0},
+                                "newer": {"trades": 35, "netAbs": 12.0, "profitFactor": 1.15, "maxDdPct": 5.0},
+                                "reasons": [],
+                                "testedAt": int(self.now),
+                                "expiresAt": int(self.now) + bridge["BACKTEST_PASS_TTL_SECONDS"],
+                                "configHash": bridge["_backtest_config_hash"]("EURUSDm", info, "trend_breakout"),
+                            }
+                        },
+                    }
+                }
+            }
+        })
+        mt5.deals = [
+            Row(ticket=1, position_id=10, magic=bridge["BOT_MAGIC"], entry=1, time=int(self.now) + 60,
+                symbol="EURUSDm", type=1, volume=0.01, price=1.101, profit=12.5, commission=-0.5, swap=0.0, fee=0.0),
+        ]
+        res_good = call_mcp_tool(app, "start_demo_bot", {"login": self.LOGIN, "server": self.SERVER})
+        self.assertEqual(res_good["status"], "ok")
+        self.assertTrue(res_good.get("demoTrial"))
+        state = call_mcp_tool(app, "get_demo_trading_state", {"login": self.LOGIN, "server": self.SERVER})
+        self.assertTrue(state["demoTrial"]["active"])
+        self.assertEqual(state["demoTrial"]["label"], "Demo trial")
+        self.assertEqual(state["demoTrial"]["trades"], 1)
+        self.assertAlmostEqual(state["demoTrial"]["netResult"], 12.0)
+        call_mcp_tool(app, "stop_demo_bot", {"login": self.LOGIN, "server": self.SERVER})
 
     def test_all_markets_queue_isolates_errors_and_persists_pause_across_restart(self):
         import time as _time

@@ -13,34 +13,32 @@ function formatPf(seg: BacktestSegmentSummary): string {
 }
 
 function getEffectiveVerdict(res: BacktestResult): BacktestVerdict {
-  if (res.verdict) return res.verdict
-  if (res.status === 'PASSED' && res.passed) return 'GOOD'
-  if (res.status === 'NOT_ENOUGH_DATA') return "CAN'T JUDGE"
-  return 'FAILING'
+  const raw = String(res.verdict || res.status || '').toUpperCase()
+  if (raw === 'GREAT' || raw === 'PASSED') return 'GREAT'
+  if (raw === 'GOOD') return 'GOOD'
+  return 'FAILED'
 }
 
 function backtestBadge(res?: BacktestResult): { label: string; cls: string } | null {
   if (!res) return null
   if (res.expired || res.configChanged) {
-    return { label: 'EXPIRED', cls: 'border-amber/30 bg-[#32281f] text-amber' }
+    return { label: 'FAILED', cls: 'border-amber/30 bg-[#32281f] text-amber' }
   }
   const v = getEffectiveVerdict(res)
-  if (v === 'GOOD') return { label: 'GOOD', cls: 'border-mint/30 bg-[#1a2d29] text-mint' }
-  if (v === 'WEAK') return { label: 'WEAK', cls: 'border-amber/30 bg-[#32281f] text-amber' }
-  if (v === "CAN'T JUDGE") return { label: "CAN'T JUDGE", cls: 'border-line bg-canvas text-muted' }
-  return { label: 'FAILING', cls: 'border-rose/30 bg-[#33222d] text-rose' }
+  if (v === 'GREAT') return { label: 'GREAT', cls: 'border-mint/30 bg-[#1a2d29] text-mint' }
+  if (v === 'GOOD') return { label: 'GOOD', cls: 'border-amber/30 bg-[#32281f] text-amber' }
+  return { label: 'FAILED', cls: 'border-rose/30 bg-[#33222d] text-rose' }
 }
 
 const VERDICT_RANK: Record<BacktestVerdict, number> = {
-  GOOD: 0,
-  WEAK: 1,
-  "CAN'T JUDGE": 2,
-  FAILING: 3,
+  GREAT: 0,
+  GOOD: 1,
+  FAILED: 2,
 }
 
 function buildWarnings(symbol: string, rec?: MarketRecommendationItem, open?: boolean, bt?: BacktestResult): string[] {
   const warnings: string[] = []
-  const btValid = Boolean(bt ? (getEffectiveVerdict(bt) === 'GOOD' && !bt.isResearch && !bt.expired && !bt.configChanged) : rec?.backtested)
+  const btValid = Boolean(bt ? (getEffectiveVerdict(bt) !== 'FAILED' && !bt.isResearch && !bt.expired && !bt.configChanged) : rec?.backtested)
   if (rec) {
     warnings.push(...rec.reasons)
   } else if (open === false) {
@@ -348,7 +346,7 @@ export function MyMarketsSection({
     <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
       <div>
         <h2 id="my-markets-title" className="text-base font-semibold">My markets <span className="ml-1 text-muted">({myMarkets.length})</span></h2>
-        <p className="text-xs text-muted">Up to 5 years of MT5 history with M1 intrabar tie-breaking, walk-forward, +50% cost stress test, and 95% confidence range. Only <strong className="text-mint">GOOD</strong> unlocks the bot.</p>
+        <p className="text-xs text-muted">Verdicts (after costs): <strong className="text-mint">GREAT</strong> (newest PF ≥ 1.2), <strong className="text-amber">GOOD</strong> (newest PF ≥ 1.1, demo trial), or <strong className="text-rose">FAILED</strong>. All results require ≥ 30 newest trades, positive older/newer net, and DD ≤ 10%.</p>
       </div>
       {onRunBacktestAll && <div className="flex flex-wrap items-center gap-2">
         {onResearchEquityChange && (
@@ -493,7 +491,7 @@ export function MyMarketsSection({
           <h3 className="text-sm font-semibold text-ink">Backtest results</h3>
           {backtestSummary && (
             <p className="mt-0.5 text-[11px] text-muted">
-              {backtestSummary.marketsTested} markets · {backtestSummary.strategiesTested} strategies tested · <strong className="text-mint">{backtestSummary.goodStrategies} GOOD</strong>. {backtestSummary.warning}
+              {backtestSummary.marketsTested} markets · {backtestSummary.strategiesTested} strategies tested · <strong className="text-mint">{backtestSummary.greatStrategies ?? 0} GREAT</strong> · <strong className="text-amber">{backtestSummary.goodStrategies} GOOD</strong>. {backtestSummary.warning}
             </p>
           )}
         </div>
@@ -505,10 +503,9 @@ export function MyMarketsSection({
           )}
           <select value={verdictFilter} onChange={(e) => setVerdictFilter(e.target.value as 'ALL' | BacktestVerdict)} className="h-9 rounded-lg border border-line bg-canvas px-2 text-xs text-ink">
             <option value="ALL">All verdicts</option>
+            <option value="GREAT">GREAT</option>
             <option value="GOOD">GOOD</option>
-            <option value="WEAK">WEAK</option>
-            <option value="FAILING">FAILING</option>
-            <option value="CAN'T JUDGE">CAN&apos;T JUDGE</option>
+            <option value="FAILED">FAILED</option>
           </select>
           <select value={sortBy} onChange={(e) => setSortBy(e.target.value as typeof sortBy)} className="h-9 rounded-lg border border-line bg-canvas px-2 text-xs text-ink">
             <option value="recent">Sort: Recent</option>
@@ -679,11 +676,15 @@ export function BacktestComparisonDialog({
 
       {confirmTarget && <div role="alert" className="mt-4 rounded-xl border border-violet/40 bg-[#241d34] p-4">
         <p className="text-sm font-semibold text-ink">
-          Switch active strategy to {confirmTarget.strategyName ?? confirmTarget.strategyId} on {result.symbol}?
+          {getEffectiveVerdict(confirmTarget) === 'GOOD'
+            ? `Try ${confirmTarget.strategyName ?? confirmTarget.strategyId} on demo (${result.symbol})?`
+            : `Switch active strategy to ${confirmTarget.strategyName ?? confirmTarget.strategyId} on ${result.symbol}?`}
         </p>
         <p className="mt-1 text-xs text-muted">
-          The bot will stay stopped after switching.
-          {!confirmTarget.passed && ' This strategy did not pass backtesting, so the bridge will block starting the bot on it.'}
+          The bot stays stopped until you press Start.
+          {getEffectiveVerdict(confirmTarget) === 'GOOD' && (
+            <strong className="ml-1 text-amber">Edge is thin and may be luck (profit factor between 1.1 and 1.2). Running it will be labeled Demo trial.</strong>
+          )}
         </p>
         <div className="mt-3 flex flex-wrap gap-2">
           <button
@@ -691,7 +692,7 @@ export function BacktestComparisonDialog({
             disabled={busy}
             className="min-h-10 rounded-lg bg-[#bc9aff] px-4 text-xs font-bold text-[#201137] hover:bg-[#ceb5ff] disabled:opacity-50"
             onClick={() => { onUseStrategy(result.symbol, confirmTarget.strategyId ?? ''); setConfirmStrategyId(null) }}
-          >{busy ? 'Applying…' : 'Confirm strategy'}</button>
+          >{busy ? 'Applying…' : getEffectiveVerdict(confirmTarget) === 'GOOD' ? 'Confirm demo trial' : 'Confirm strategy'}</button>
           <button type="button" className={btn} onClick={() => setConfirmStrategyId(null)}>Cancel</button>
         </div>
       </div>}
@@ -699,11 +700,12 @@ export function BacktestComparisonDialog({
       <div className="mt-4 space-y-3">
         {strategies.map((s) => {
           const sid = s.strategyId ?? ''
+          const v = getEffectiveVerdict(s)
           const isRecommended = sid === recommendedId
           const isOlderChoice = sid === selectedId
           const isCurrent = sid === activeStrategyId
           const hasValidPass = Boolean(
-            getEffectiveVerdict(s) === 'GOOD'
+            (v === 'GREAT' || v === 'GOOD')
             && !result.isResearch && !s.isResearch
             && !result.expired && !s.expired && !s.configChanged
           )
@@ -711,9 +713,10 @@ export function BacktestComparisonDialog({
             result.isResearch || s.isResearch
               ? 'Research-equity only'
               : !hasValidPass
-                ? 'Only GOOD unlocks the bot'
+                ? (s.notEnoughData ? 'Not enough data to judge' : 'Strategy failed backtest')
                 : null
           )
+          const actionLabel = v === 'GOOD' ? 'Try on demo' : 'Use this strategy'
           const badge = backtestBadge(s)
           return <div key={sid} className={`rounded-xl border p-3.5 ${isRecommended ? 'border-mint/40 bg-[#182623]' : 'border-line bg-canvas'}`}>
             <div className="flex flex-wrap items-start justify-between gap-2">
@@ -721,7 +724,7 @@ export function BacktestComparisonDialog({
                 <h3 className="font-display text-sm font-bold text-ink">{s.strategyName ?? sid}</h3>
                 {badge && <span className={`rounded border px-1.5 py-0.5 text-[10px] font-bold ${badge.cls}`}>{badge.label}</span>}
                 {s.usedM1 && <span className="rounded border border-line bg-panel px-1.5 py-0.5 text-[10px] font-semibold text-muted">M1 intrabar</span>}
-                {isRecommended && <span className="rounded border border-mint/40 bg-[#1f3b34] px-1.5 py-0.5 text-[10px] font-bold text-mint">Recommended</span>}
+                {isRecommended && <span className={`rounded border px-1.5 py-0.5 text-[10px] font-bold ${v === 'GOOD' ? 'border-amber/40 bg-[#32281f] text-amber' : 'border-mint/40 bg-[#1f3b34] text-mint'}`}>{v === 'GOOD' ? 'Demo trial' : 'Recommended'}</span>}
                 {isOlderChoice && !isRecommended && <span className="rounded border border-amber/30 bg-[#32281f] px-1.5 py-0.5 text-[10px] font-bold text-amber">Best on older 70%</span>}
               </div>
               <div className="flex flex-col items-end gap-1">
@@ -733,7 +736,7 @@ export function BacktestComparisonDialog({
                     disabled={Boolean(disabledReason)}
                     className={btn}
                     onClick={() => setConfirmStrategyId(sid)}
-                  >Use this strategy</button>
+                  >{actionLabel}</button>
                 )}
                 {!isCurrent && disabledReason && <span className="text-[11px] text-muted">{disabledReason}</span>}
               </div>

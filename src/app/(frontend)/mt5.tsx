@@ -70,9 +70,17 @@ export type StrategyLibraryItem = {
   riskRules: string
   label: string
 }
+export type DemoTrialStatus = {
+  active: boolean
+  label?: string
+  startedAt?: number
+  trades?: number
+  netResult?: number
+}
 export type DemoTradingState = {
   tradingEnabled: boolean; blocked: boolean; symbol: string; backtested: boolean; lotSize: number; magic: number
-  activeStrategy?: string; activeStrategyName?: string; strategyLibrary?: StrategyLibraryItem[]
+  activeStrategy?: string; activeStrategyName?: string; activeVerdict?: BacktestVerdict; demoTrial?: DemoTrialStatus
+  strategyLibrary?: StrategyLibraryItem[]
   haltedByDrawdown: boolean; peakEquity: number; peakDrawdownPct: number
   positions: DemoPosition[]; botOpenPositions: number; tradesToday: number
   dailyStartEquity: number; dailyLossPct: number
@@ -180,7 +188,7 @@ export type TimeframeCoverage = {
   issue: string | null
   fix: string | null
 }
-export type BacktestVerdict = 'GOOD' | 'WEAK' | 'FAILING' | "CAN'T JUDGE"
+export type BacktestVerdict = 'GREAT' | 'GOOD' | 'FAILED'
 export type WalkForwardSummary = {
   periods: { period: number; trades: number; netAbs: number; profitable: boolean }[]
   profitablePeriods: number
@@ -214,6 +222,7 @@ export type BacktestQueue = {
 export type BacktestSummary = {
   marketsTested: number
   strategiesTested: number
+  greatStrategies?: number
   goodStrategies: number
   warning: string
 }
@@ -221,8 +230,9 @@ export type BacktestResult = {
   symbol: string
   strategyId?: string
   strategyName?: string
-  status: 'PASSED' | 'FAILED' | 'NOT_ENOUGH_DATA'
+  status: string
   verdict?: BacktestVerdict
+  notEnoughData?: boolean
   passed: boolean
   validPass?: boolean
   expired?: boolean

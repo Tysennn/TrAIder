@@ -47,13 +47,16 @@ test('market switching uses shared UseMarketButton and blocks unsafe switches', 
   assert.match(src, /stopPropagation/)
 })
 
-test('backtest UI gates bot on GOOD verdict only and labels research equity clearly', () => {
+test('backtest UI shows only GREAT, GOOD, and FAILED verdicts and labels demo trial clearly', () => {
   const src = read('src/app/(frontend)/markets-browser.tsx')
+  assert.match(src, /GREAT/)
   assert.match(src, /GOOD/)
-  assert.match(src, /WEAK/)
-  assert.match(src, /FAILING/)
-  assert.match(src, /CAN'T JUDGE/)
-  assert.match(src, /Only GOOD unlocks the bot/)
+  assert.match(src, /FAILED/)
+  assert.doesNotMatch(src, /WEAK/)
+  assert.doesNotMatch(src, /FAILING/)
+  assert.doesNotMatch(src, /CAN'T JUDGE/)
+  assert.match(src, /Try on demo/)
+  assert.match(src, /Edge is thin and may be luck/)
   assert.match(src, /Research equity mode/)
 })
 

@@ -25,7 +25,7 @@ HOST = "127.0.0.1"
 PORT = 8765
 MCP_PATH = "/mcp"
 PAIR_PATH = "/pair"
-BRIDGE_VERSION = "2.8.0"
+BRIDGE_VERSION = "2.9.0"
 MAX_UPDATE_BODY_BYTES = 512 * 1024
 MAX_PAIR_BODY_BYTES = 256
 PAIR_TIMEOUT_SECONDS = 60.0
@@ -65,15 +65,16 @@ RECOMMENDED_MAX_BARS = 100000
 BACKTEST_MIN_SPAN_DAYS = 950
 BACKTEST_PASS_TTL_SECONDS = 30 * 24 * 60 * 60
 BACKTEST_MIN_NEW_TRADES = 30
-BACKTEST_MIN_PROFIT_FACTOR = 1.2
+BACKTEST_GREAT_MIN_PF = 1.2
+BACKTEST_GOOD_MIN_PF = 1.1
+BACKTEST_MIN_PROFIT_FACTOR = BACKTEST_GREAT_MIN_PF
 BACKTEST_MAX_DD_PCT = 10.0
 BACKTEST_MIN_H1_BARS = 1000
 BACKTEST_COST_STRESS_MULT = 1.5
 BACKTEST_WF_PERIODS = 4
+VERDICT_GREAT = "GREAT"
 VERDICT_GOOD = "GOOD"
-VERDICT_WEAK = "WEAK"
-VERDICT_FAILING = "FAILING"
-VERDICT_CANT_JUDGE = "CAN'T JUDGE"
+VERDICT_FAILED = "FAILED"
 MAX_SPREAD_PCT_OF_STOP = 10.0
 MAX_RECOMMENDATION_SYMBOLS = 20
 MARKETS_PAGE_SIZE = 50
@@ -1605,6 +1606,90 @@ def save_backtest_store(path: Path, data: dict[str, Any]) -> None:
     _atomic_write_json(path, data)
 
 
+def _classify_backtest_verdict(
+    older: dict[str, Any] | None,
+    newer: dict[str, Any] | None,
+) -> tuple[str, list[str], bool]:
+    """Classify a strategy into strictly GREAT, GOOD, or FAILED (after costs).
+
+    Returns (verdict, reasons, not_enough_data).
+    """
+    if not isinstance(older, dict) or not isinstance(newer, dict):
+        return VERDICT_FAILED, ["Not enough data to judge."], True
+
+    newer_trades = int(newer.get("trades", 0) or 0)
+    if newer_trades < BACKTEST_MIN_NEW_TRADES:
+        return (
+            VERDICT_FAILED,
+            [f"Not enough data to judge: newest 30% has {newer_trades} trades (need at least {BACKTEST_MIN_NEW_TRADES})."],
+            True,
+        )
+
+    older_net = _safe_float(older.get("netAbs"), 0.0)
+    newer_net = _safe_float(newer.get("netAbs"), 0.0)
+    newer_dd = _safe_float(newer.get("maxDdPct"), 0.0)
+    pf_inf = bool(newer.get("profitFactorInfinite"))
+    pf = _safe_float(newer.get("profitFactor"), 0.0)
+    pf_great = pf_inf or pf >= BACKTEST_GREAT_MIN_PF
+    pf_good = pf_inf or pf >= BACKTEST_GOOD_MIN_PF
+
+    reasons: list[str] = []
+    if older_net <= 0:
+        reasons.append(f"Older 70% is not profitable ({older_net:+.2f}).")
+    if newer_net <= 0:
+        reasons.append(f"Newest 30% is not profitable ({newer_net:+.2f}).")
+    if not pf_good:
+        reasons.append(
+            f"Newest 30% profit factor is {pf:.2f} (need at least {BACKTEST_GOOD_MIN_PF:.1f} for GOOD, {BACKTEST_GREAT_MIN_PF:.1f} for GREAT)."
+        )
+    if newer_dd > BACKTEST_MAX_DD_PCT:
+        reasons.append(f"Newest 30% max drawdown is {newer_dd:.2f}% (max {BACKTEST_MAX_DD_PCT:.0f}%).")
+
+    if reasons:
+        return VERDICT_FAILED, reasons, False
+    if pf_great:
+        return VERDICT_GREAT, [], False
+    return (
+        VERDICT_GOOD,
+        ["Edge is thin (profit factor between 1.1 and 1.2) and may be luck."],
+        False,
+    )
+
+
+def _recheck_strategy_entry(entry: dict[str, Any], *, now: float) -> dict[str, Any]:
+    """Recheck a saved strategy record under the current GREAT / GOOD / FAILED rules."""
+    item = dict(entry)
+    older = item.get("older")
+    newer = item.get("newer")
+    if isinstance(older, dict) and isinstance(newer, dict):
+        verdict, reasons, not_enough_data = _classify_backtest_verdict(older, newer)
+        item["verdict"] = verdict
+        item["reasons"] = reasons
+        item["notEnoughData"] = not_enough_data
+    else:
+        raw_v = str(item.get("verdict") or item.get("status") or "").upper()
+        if raw_v in (VERDICT_GREAT, "PASSED"):
+            verdict = VERDICT_GREAT
+        elif raw_v == VERDICT_GOOD:
+            verdict = VERDICT_GOOD
+        else:
+            verdict = VERDICT_FAILED
+            if not item.get("reasons"):
+                item["reasons"] = ["Not enough data to judge."]
+        item["verdict"] = verdict
+        item["notEnoughData"] = bool(item.get("notEnoughData")) or raw_v in ("NOT_ENOUGH_DATA", "CAN'T JUDGE")
+
+    tested_at = _safe_float(item.get("testedAt"), 0.0)
+    expires_at = _safe_float(item.get("expiresAt"), tested_at + BACKTEST_PASS_TTL_SECONDS)
+    expired = now > expires_at
+    passed = item["verdict"] in (VERDICT_GREAT, VERDICT_GOOD)
+    item["status"] = item["verdict"]
+    item["passed"] = passed
+    item["expired"] = expired
+    item["validPass"] = bool(passed and not expired and not item.get("isResearch"))
+    return item
+
+
 def _evaluate_saved_backtest(
     store: dict[str, Any],
     account_key: str,
@@ -1616,7 +1701,8 @@ def _evaluate_saved_backtest(
 ) -> tuple[bool, dict[str, Any] | None, str | None]:
     """Return (valid_pass, annotated_entry, invalid_reason) for exact market + strategy.
 
-    Only non-research runs with verdict == 'GOOD' (or legacy status == 'PASSED') unlock the bot.
+    Rechecks saved results under GREAT / GOOD / FAILED rules.
+    Only non-research GREAT or GOOD results (unexpired, matching configHash) unlock the bot.
     """
     acct = store.get("accounts", {}).get(account_key)
     root = acct.get(symbol) if isinstance(acct, dict) else None
@@ -1639,24 +1725,18 @@ def _evaluate_saved_backtest(
     if entry.get("isResearch"):
         return False, None, "Research-equity results cannot unlock the bot."
 
-    annotated = dict(entry)
-    tested_at = _safe_float(entry.get("testedAt"), 0.0)
-    expires_at = _safe_float(entry.get("expiresAt"), tested_at + BACKTEST_PASS_TTL_SECONDS)
-    expired = now > expires_at
+    annotated = _recheck_strategy_entry(entry, now=now)
     current_hash = _backtest_config_hash(symbol, info, strategy_id) if info is not None else str(entry.get("configHash", ""))
     hash_mismatch = bool(info is not None and entry.get("configHash") != current_hash)
-    annotated["expired"] = expired
     annotated["configChanged"] = hash_mismatch
 
-    verdict = entry.get("verdict")
-    verdict_ok = (verdict == VERDICT_GOOD) if isinstance(verdict, str) else (entry.get("status") == "PASSED" and bool(entry.get("passed")))
-    if not verdict_ok or not entry.get("passed"):
-        label = verdict if isinstance(verdict, str) else entry.get("status", "FAILED")
-        reasons = entry.get("reasons") or []
-        detail = "; ".join(str(r) for r in reasons[:2]) if reasons else label
+    verdict = annotated["verdict"]
+    if verdict not in (VERDICT_GREAT, VERDICT_GOOD):
+        reasons = annotated.get("reasons") or []
+        detail = "; ".join(str(r) for r in reasons[:2]) if reasons else "FAILED"
         annotated["validPass"] = False
-        return False, annotated, f"Backtest verdict is {label} (only GOOD unlocks the bot): {detail}."
-    if expired:
+        return False, annotated, f"Backtest verdict is FAILED: {detail}"
+    if annotated["expired"]:
         annotated["validPass"] = False
         return False, annotated, "Backtest pass expired (older than 30 days). Run a new backtest."
     if hash_mismatch:
@@ -1774,32 +1854,14 @@ def _compute_strategy_verdict(
     not_enough_data: bool,
     older: dict[str, Any] | None,
     newer: dict[str, Any] | None,
-    walk_forward: dict[str, Any] | None,
-    stress_net: float | None,
-    ci95: dict[str, Any] | None,
+    walk_forward: dict[str, Any] | None = None,
+    stress_net: float | None = None,
+    ci95: dict[str, Any] | None = None,
 ) -> tuple[str, list[str]]:
-    """Classify strategy into GOOD, WEAK, FAILING, or CAN'T JUDGE."""
-    if not_enough_data or older is None or newer is None:
-        return VERDICT_CANT_JUDGE, []
-    total_net = _safe_float(older.get("netAbs"), 0.0) + _safe_float(newer.get("netAbs"), 0.0)
-    extra_reasons: list[str] = []
-    wf_ok = bool(walk_forward and walk_forward.get("majorityProfitable"))
-    stress_ok = stress_net is not None and stress_net > 0
-    ci_ok = bool(ci95 and ci95.get("aboveZero"))
-    if not wf_ok:
-        extra_reasons.append("Not profitable in most walk-forward periods.")
-    if not stress_ok:
-        s_txt = f"{stress_net:+.2f}" if stress_net is not None else "n/a"
-        extra_reasons.append(f"Loses money with +50% costs ({s_txt}).")
-    if not ci_ok:
-        lo = ci95["low"] if ci95 else 0.0
-        extra_reasons.append(f"95% confidence range is not strictly above zero (low {lo:+.2f}).")
-
-    if passed_base and wf_ok and stress_ok and ci_ok:
-        return VERDICT_GOOD, []
-    if total_net <= 0:
-        return VERDICT_FAILING, extra_reasons
-    return VERDICT_WEAK, extra_reasons
+    """Classify strategy strictly into GREAT, GOOD, or FAILED (after costs)."""
+    _ = (passed_base, not_enough_data, walk_forward, stress_net, ci95)
+    verdict, reasons, _ = _classify_backtest_verdict(older, newer)
+    return verdict, reasons
 
 
 def _compute_daily_swap(
@@ -2164,11 +2226,12 @@ def run_trend_breakout_backtest(
     if len(h1_bars) < BACKTEST_MIN_H1_BARS or len(h4_bars) < H4_EMA_SLOW + 10:
         return {
             "symbol": symbol,
-            "status": "NOT_ENOUGH_DATA",
-            "verdict": VERDICT_CANT_JUDGE,
+            "status": VERDICT_FAILED,
+            "verdict": VERDICT_FAILED,
             "passed": False,
+            "notEnoughData": True,
             "reasons": [
-                f"Insufficient history ({len(h1_bars)} H1 bars, {len(h4_bars)} H4 bars; need at least {BACKTEST_MIN_H1_BARS} H1 and {H4_EMA_SLOW + 10} H4)."
+                f"Not enough data to judge ({len(h1_bars)} H1 bars, {len(h4_bars)} H4 bars; need at least {BACKTEST_MIN_H1_BARS} H1 and {H4_EMA_SLOW + 10} H4)."
             ],
             "older": None,
             "newer": None,
@@ -2299,43 +2362,9 @@ def _finalize_strategy_result(
     ci95: dict[str, Any] | None = None,
     used_m1: bool = False,
 ) -> dict[str, Any]:
-    reasons: list[str] = []
-    not_enough_data = False
-    if newer["trades"] < BACKTEST_MIN_NEW_TRADES:
-        not_enough_data = True
-        reasons.append(f"Newest 30% has {newer['trades']} trades (need at least {BACKTEST_MIN_NEW_TRADES}).")
-    if older["netAbs"] <= 0:
-        reasons.append(f"Older 70% is not profitable ({older['netAbs']:+.2f}).")
-    if newer["netAbs"] <= 0:
-        reasons.append(f"Newest 30% is not profitable ({newer['netAbs']:+.2f}).")
-    pf_ok = newer["profitFactorInfinite"] or (newer["profitFactor"] is not None and newer["profitFactor"] >= BACKTEST_MIN_PROFIT_FACTOR)
-    if not pf_ok:
-        pf_display = f"{newer['profitFactor']:.2f}" if newer["profitFactor"] is not None else "0.00"
-        reasons.append(f"Newest 30% profit factor is {pf_display} (need at least {BACKTEST_MIN_PROFIT_FACTOR:.1f}).")
-    if newer["maxDdPct"] > BACKTEST_MAX_DD_PCT:
-        reasons.append(f"Newest 30% max drawdown is {newer['maxDdPct']:.2f}% (max {BACKTEST_MAX_DD_PCT:.0f}%).")
-
-    passed_base = not reasons
-    verdict, extra_reasons = _compute_strategy_verdict(
-        passed_base=passed_base,
-        not_enough_data=not_enough_data,
-        older=older,
-        newer=newer,
-        walk_forward=walk_forward,
-        stress_net=stress_net,
-        ci95=ci95,
-    )
-    all_reasons = reasons + extra_reasons
-
-    if verdict == VERDICT_GOOD:
-        status = "PASSED"
-        passed = True
-    elif not_enough_data:
-        status = "NOT_ENOUGH_DATA"
-        passed = False
-    else:
-        status = "FAILED"
-        passed = False
+    verdict, reasons, not_enough_data = _classify_backtest_verdict(older, newer)
+    passed = verdict in (VERDICT_GREAT, VERDICT_GOOD)
+    status = verdict
 
     return {
         "strategyId": strategy_id,
@@ -2344,7 +2373,8 @@ def _finalize_strategy_result(
         "status": status,
         "verdict": verdict,
         "passed": passed,
-        "reasons": all_reasons,
+        "notEnoughData": not_enough_data,
+        "reasons": reasons,
         "older": older,
         "newer": newer,
         "walkForward": walk_forward,
@@ -2752,11 +2782,12 @@ def run_all_strategies_backtest(
                 "strategyId": sid,
                 "strategyName": STRATEGY_NAME_BY_ID[sid],
                 "symbol": symbol,
-                "status": "NOT_ENOUGH_DATA",
-                "verdict": VERDICT_CANT_JUDGE,
+                "status": VERDICT_FAILED,
+                "verdict": VERDICT_FAILED,
                 "passed": False,
+                "notEnoughData": True,
                 "isResearch": bool(is_research),
-                "reasons": [f"Insufficient M15 history ({len(m15_sorted)} bars; need at least {BACKTEST_MIN_M15_BARS})."],
+                "reasons": [f"Not enough data to judge ({len(m15_sorted)} M15 bars; need at least {BACKTEST_MIN_M15_BARS})."],
                 "older": None,
                 "newer": None,
                 "walkForward": None,
@@ -2857,36 +2888,61 @@ def run_all_strategies_backtest(
             entry["isResearch"] = bool(is_research)
             strategies[sid] = entry
 
-    selected_id = select_best_strategy_from_older(strategies)
+    # Choose strictly from older 70%; recommend GREAT before GOOD.
+    older_candidates = sorted(
+        (
+            (sid, _safe_float(strategies[sid]["older"].get("netAbs"), -math.inf))
+            for sid in VALID_STRATEGIES
+            if isinstance(strategies.get(sid), dict)
+            and isinstance(strategies[sid].get("older"), dict)
+            and int(strategies[sid]["older"].get("trades", 0) or 0) > 0
+            and _safe_float(strategies[sid]["older"].get("netAbs"), 0.0) > 0
+        ),
+        key=lambda item: item[1],
+        reverse=True,
+    )
+    great_older = [sid for sid, _ in older_candidates if strategies[sid].get("verdict") == VERDICT_GREAT]
+    good_older = [sid for sid, _ in older_candidates if strategies[sid].get("verdict") == VERDICT_GOOD]
+    selected_id = older_candidates[0][0] if older_candidates else None
     recommended_id: str | None = None
-    if selected_id is not None and not is_research and strategies[selected_id].get("verdict") == VERDICT_GOOD:
-        recommended_id = selected_id
+    if not is_research:
+        if great_older:
+            recommended_id = great_older[0]
+            selected_id = recommended_id
+        elif good_older:
+            recommended_id = good_older[0]
+            selected_id = recommended_id
 
     if is_research:
         summary = "Research-equity run (cannot unlock the bot)."
-        top_status = strategies[selected_id]["status"] if selected_id is not None else "NOT_ENOUGH_DATA"
-        top_verdict = strategies[selected_id].get("verdict", VERDICT_CANT_JUDGE) if selected_id is not None else VERDICT_CANT_JUDGE
+        top_verdict = strategies[selected_id].get("verdict", VERDICT_FAILED) if selected_id is not None else VERDICT_FAILED
+        top_status = top_verdict
         top_passed = False
         top_reasons = ["Research-equity backtests are for study only and never unlock the bot."]
     elif recommended_id is not None:
-        summary = f"Recommended (GOOD): {STRATEGY_NAME_BY_ID[recommended_id]}"
-        top_status = "PASSED"
-        top_verdict = VERDICT_GOOD
+        rec_v = strategies[recommended_id]["verdict"]
+        summary = (
+            f"Recommended (GREAT): {STRATEGY_NAME_BY_ID[recommended_id]}"
+            if rec_v == VERDICT_GREAT
+            else f"Demo trial (GOOD): {STRATEGY_NAME_BY_ID[recommended_id]} — edge is thin and may be luck."
+        )
+        top_verdict = rec_v
+        top_status = rec_v
         top_passed = True
-        top_reasons = []
+        top_reasons = list(strategies[recommended_id].get("reasons", []))
     elif all(s.get("older") is None for s in strategies.values()):
-        summary = "Backtest data could not be read or is insufficient — nothing was tested."
-        top_status = "NOT_ENOUGH_DATA"
-        top_verdict = VERDICT_CANT_JUDGE
+        summary = "Not enough data to judge — nothing was tested."
+        top_verdict = VERDICT_FAILED
+        top_status = VERDICT_FAILED
         top_passed = False
-        top_reasons = ["No strategy could be tested because required MT5 history was unavailable."]
+        top_reasons = ["Not enough data to judge: required MT5 history was unavailable."]
     else:
         summary = "No recommended strategy. Do not run the bot on this market."
-        top_status = strategies[selected_id]["status"] if selected_id is not None else strategies[STRATEGY_TREND_BREAKOUT]["status"]
-        top_verdict = strategies[selected_id].get("verdict", VERDICT_CANT_JUDGE) if selected_id is not None else VERDICT_CANT_JUDGE
+        top_verdict = VERDICT_FAILED
+        top_status = VERDICT_FAILED
         top_passed = False
         top_reasons = (
-            [f"Best on older 70% ({STRATEGY_NAME_BY_ID[selected_id]}) is {top_verdict} (only GOOD unlocks the bot)."] + list(strategies[selected_id]["reasons"])
+            [f"Best on older 70% ({STRATEGY_NAME_BY_ID[selected_id]}) is FAILED."] + list(strategies[selected_id]["reasons"])
             if selected_id is not None
             else ["No strategy was profitable on the older 70% segment."]
         )
@@ -2899,6 +2955,7 @@ def run_all_strategies_backtest(
         "status": top_status,
         "verdict": top_verdict,
         "passed": top_passed,
+        "notEnoughData": all(bool(s.get("notEnoughData")) for s in strategies.values()),
         "isResearch": bool(is_research),
         "researchEquity": round(initial_equity, 2) if is_research else None,
         "reasons": top_reasons,
@@ -3405,12 +3462,36 @@ class _BacktestManager:
                 if not isinstance(entry, dict):
                     continue
                 item = dict(entry)
-                expires_at = _safe_float(entry.get("expiresAt"), _safe_float(entry.get("testedAt"), 0.0) + BACKTEST_PASS_TTL_SECONDS)
-                item["expired"] = now > expires_at
                 item["isResearch"] = bool(research or entry.get("isResearch"))
-                verdict = entry.get("verdict")
-                ok = (verdict == VERDICT_GOOD) if isinstance(verdict, str) else (entry.get("status") == "PASSED" and bool(entry.get("passed")))
-                item["validPass"] = bool(ok and not item["expired"] and not item["isResearch"])
+                if isinstance(entry.get("strategies"), dict):
+                    rechecked_strats = {
+                        sid: _recheck_strategy_entry({**s, "isResearch": item["isResearch"]}, now=now)
+                        for sid, s in entry["strategies"].items()
+                        if isinstance(s, dict)
+                    }
+                    item["strategies"] = rechecked_strats
+                    great_ids = [sid for sid, s in rechecked_strats.items() if s["verdict"] == VERDICT_GREAT]
+                    good_ids = [sid for sid, s in rechecked_strats.items() if s["verdict"] == VERDICT_GOOD]
+                    if great_ids:
+                        top_v = VERDICT_GREAT
+                        rec_id = None if item["isResearch"] else great_ids[0]
+                    elif good_ids:
+                        top_v = VERDICT_GOOD
+                        rec_id = None if item["isResearch"] else good_ids[0]
+                    else:
+                        top_v = VERDICT_FAILED
+                        rec_id = None
+                    item["verdict"] = top_v
+                    item["status"] = top_v
+                    item["passed"] = top_v in (VERDICT_GREAT, VERDICT_GOOD)
+                    item["notEnoughData"] = all(bool(s.get("notEnoughData")) for s in rechecked_strats.values())
+                    item["recommendedStrategyId"] = rec_id
+                    tested_at = _safe_float(entry.get("testedAt"), 0.0)
+                    expires_at = _safe_float(entry.get("expiresAt"), tested_at + BACKTEST_PASS_TTL_SECONDS)
+                    item["expired"] = now > expires_at
+                    item["validPass"] = bool(item["passed"] and not item["expired"] and not item["isResearch"])
+                else:
+                    item = _recheck_strategy_entry(item, now=now)
                 out[sym] = item
             return out
 
@@ -3418,6 +3499,12 @@ class _BacktestManager:
         research_results = _annotate(store.get("researchAccounts", {}).get(account_key, {}), research=True)
         tested_strategies = sum(
             len(r["strategies"]) if isinstance(r.get("strategies"), dict) else 1
+            for r in results.values()
+        )
+        great_count = sum(
+            sum(1 for s in r["strategies"].values() if isinstance(s, dict) and s.get("verdict") == VERDICT_GREAT)
+            if isinstance(r.get("strategies"), dict)
+            else (1 if r.get("verdict") == VERDICT_GREAT else 0)
             for r in results.values()
         )
         good_count = sum(
@@ -3434,6 +3521,7 @@ class _BacktestManager:
             "summary": {
                 "marketsTested": len(results),
                 "strategiesTested": tested_strategies,
+                "greatStrategies": great_count,
                 "goodStrategies": good_count,
                 "warning": "Testing many markets and strategies increases the chance that some look good purely by luck.",
             },
@@ -4571,6 +4659,7 @@ def _read_demo_state_inner(
     now: float,
     bot_snapshot: dict[str, Any] | None = None,
     active_strategy: str = STRATEGY_TREND_BREAKOUT,
+    trial_state: dict[str, Any] | None = None,
     account_key: str = "",
     backtest_store: dict[str, Any] | None = None,
     news_provider: Callable[[float], dict[str, Any]] | None = None,
@@ -4648,11 +4737,42 @@ def _read_demo_state_inner(
     elif atr is None:
         risk_skip_reason = "Insufficient H1 candles for ATR stop calculation."
 
-    bt_ok, _bt_entry, bt_reason = (
+    bt_ok, bt_entry, bt_reason = (
         _evaluate_saved_backtest(backtest_store, account_key, demo_symbol, info=info, now=now, strategy_id=active_strategy)
         if backtest_store is not None and account_key
         else (False, None, "No backtest has been run for this market yet.")
     )
+    active_verdict = bt_entry.get("verdict") if isinstance(bt_entry, dict) else VERDICT_FAILED
+    demo_trial: dict[str, Any] = {"active": False}
+    if (
+        isinstance(trial_state, dict)
+        and trial_state.get("active")
+        and trial_state.get("symbol") == demo_symbol
+        and trial_state.get("strategyId") == active_strategy
+    ):
+        started_at = int(trial_state.get("startedAt") or 0)
+        trial_trades = 0
+        trial_net = 0.0
+        for deal in (deals or ()):
+            if int(getattr(deal, "magic", 0)) != BOT_MAGIC:
+                continue
+            deal_time = int(getattr(deal, "time", 0) or 0)
+            deal_entry = int(getattr(deal, "entry", -1))
+            if deal_time >= started_at and deal_entry in (1, 2, 3):  # OUT / INOUT / OUT_BY
+                trial_trades += 1
+                trial_net += (
+                    _safe_float(getattr(deal, "profit", 0.0))
+                    + _safe_float(getattr(deal, "commission", 0.0))
+                    + _safe_float(getattr(deal, "swap", 0.0))
+                    + _safe_float(getattr(deal, "fee", 0.0))
+                )
+        demo_trial = {
+            "active": True,
+            "label": "Demo trial",
+            "startedAt": started_at,
+            "trades": trial_trades,
+            "netResult": round(trial_net, digits),
+        }
     return {
         "tradingEnabled": bool(allow_demo_trading),
         "blocked": bool(state_record.get("blocked", False)),
@@ -4662,6 +4782,8 @@ def _read_demo_state_inner(
         "symbol": demo_symbol,
         "activeStrategy": active_strategy,
         "activeStrategyName": STRATEGY_NAME_BY_ID.get(active_strategy, active_strategy),
+        "activeVerdict": active_verdict,
+        "demoTrial": demo_trial,
         "strategyLibrary": list(STRATEGY_LIBRARY),
         "backtested": bt_ok,
         "backtestReason": bt_reason,
@@ -4757,6 +4879,7 @@ def create_bridge(
     terminal_lock = Lock()
     symbol_state = {"current": demo_symbol}
     strategy_state = {"current": STRATEGY_TREND_BREAKOUT}
+    trial_state: dict[str, Any] = {"active": False, "startedAt": None, "symbol": None, "strategyId": None}
     backtest_manager = _BacktestManager(
         mt5,
         terminal_lock=terminal_lock,
@@ -4941,6 +5064,7 @@ def create_bridge(
                 now=now,
                 bot_snapshot=bot.snapshot(),
                 active_strategy=strategy_state["current"],
+                trial_state=trial_state,
                 account_key=key,
                 backtest_store=bt_store,
                 news_provider=news_provider,
@@ -5187,7 +5311,7 @@ def create_bridge(
             info = _get_symbol_for_trading(mt5, current_sym)
             with backtest_store_lock:
                 bt_store = load_backtest_store(resolved_backtest_store)
-            bt_ok, _bt_entry, bt_reason = _evaluate_saved_backtest(
+            bt_ok, bt_entry, bt_reason = _evaluate_saved_backtest(
                 bt_store, _account_key(clean_server, clean_login), current_sym,
                 info=info, now=now_fn(), strategy_id=current_strat,
             )
@@ -5195,9 +5319,23 @@ def create_bridge(
                 strat_name = STRATEGY_NAME_BY_ID.get(current_strat, current_strat)
                 return {
                     "status": "not_backtested",
-                    "message": f"{current_sym} ({strat_name}) cannot start the bot: {bt_reason or 'No valid passing backtest found.'}",
+                    "message": f"{current_sym} ({strat_name}) cannot start the bot: {bt_reason or 'Backtest verdict must be GREAT or GOOD.'}",
                 }
-            return bot.start(clean_login, clean_server)
+            res = bot.start(clean_login, clean_server)
+            if res.get("status") == "ok":
+                verdict = bt_entry.get("verdict") if isinstance(bt_entry, dict) else VERDICT_FAILED
+                if verdict == VERDICT_GOOD:
+                    trial_state.update({
+                        "active": True,
+                        "startedAt": int(now_fn()),
+                        "symbol": current_sym,
+                        "strategyId": current_strat,
+                    })
+                    res["demoTrial"] = True
+                    res["message"] = "Demo trial started (GOOD verdict: edge is thin and may be luck)."
+                else:
+                    trial_state.update({"active": False, "startedAt": None, "symbol": None, "strategyId": None})
+            return res
 
         with terminal_lock:
             return verify_account(mt5, clean_login, clean_server, verify_and_start)

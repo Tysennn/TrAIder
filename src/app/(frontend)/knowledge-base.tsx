@@ -243,11 +243,13 @@ export default function KnowledgeBase({
             ? Object.values(backtestResults).map((root) => {
                 const entry = root.strategies?.[sid] ?? (sid === 'trend_breakout' ? root : undefined)
                 if (!entry) return null
-                const validPass = entry.status === 'PASSED' && entry.passed && !root.expired && !entry.configChanged
+                const rawV = String(entry.verdict || entry.status || '').toUpperCase()
+                const expired = Boolean(root.expired || entry.expired || entry.configChanged)
+                const label = expired ? 'FAILED' : (rawV === 'GREAT' || rawV === 'PASSED') ? 'GREAT' : rawV === 'GOOD' ? 'GOOD' : 'FAILED'
                 return {
                   symbol: root.symbol,
-                  label: validPass ? 'PASSED' : root.expired ? 'EXPIRED' : entry.status === 'NOT_ENOUGH_DATA' ? 'NOT ENOUGH DATA' : 'FAILED',
-                  cls: validPass ? 'border-mint/30 bg-[#1a2d29] text-mint' : entry.status === 'NOT_ENOUGH_DATA' || root.expired ? 'border-amber/30 bg-[#32281f] text-amber' : 'border-rose/30 bg-[#33222d] text-rose',
+                  label,
+                  cls: label === 'GREAT' ? 'border-mint/30 bg-[#1a2d29] text-mint' : label === 'GOOD' ? 'border-amber/30 bg-[#32281f] text-amber' : 'border-rose/30 bg-[#33222d] text-rose',
                 }
               }).filter((x): x is { symbol: string; label: string; cls: string } => x !== null)
             : []
